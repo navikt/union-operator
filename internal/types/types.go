@@ -100,6 +100,10 @@ func (u *UnionEnv) ServiceAccountByName(name string) ServiceAccount {
 	return u.ServiceAccount(datanavnov1.UnionServiceAccount{Name: name})
 }
 
+func (u *UnionEnv) UnionDataBucket() string {
+	return fmt.Sprintf("union-nav-metadata-%s-%s", u.Project, u.Domain)
+}
+
 func (s *ServiceAccount) GoogleServiceAccountName() string {
 	name := fmt.Sprintf("%s-%s-%s", s.Name, s.Domain, s.Project)
 	hash := sha256.Sum256([]byte(name))
