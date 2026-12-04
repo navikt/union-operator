@@ -107,11 +107,16 @@ func (u *UnionEnv) UnionDataBucket() string {
 	hash := sha256.Sum256([]byte(projectDomain))
 	hashStr := hex.EncodeToString(hash[:2])
 
+	bucketName := fmt.Sprintf("union-nav-metadata-%s-%s-%s", u.Project, u.Domain, hashStr)
 	if u.Environment == "dev" {
-		return fmt.Sprintf("%s-union-nav-metadata-%s-%s-%s-%s-%s", u.Environment, u.Project, u.Domain, u.Environment, hashStr)
+		if len(bucketName) > 59 {
+			bucketName = bucketName[:59]
+		}
+		bucketName = bucketName + "-dev"
+		return bucketName
 	}
 
-	return fmt.Sprintf("union-nav-metadata-%s-%s-%s", u.Project, u.Domain, hashStr)
+	return bucketName
 }
 
 func (s *ServiceAccount) GoogleServiceAccountName() string {
