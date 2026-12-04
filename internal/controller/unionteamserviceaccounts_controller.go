@@ -95,11 +95,10 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 	}
 
 	unionEnv := &uniontypes.UnionEnv{
-		Project:             utsa.Spec.Project,
-		Domain:              utsa.Spec.Domain,
-		Environment:         r.UnionConfig.Environment,
-		GCPProjectName:      r.UnionConfig.GCPProjectName,
-		PlatformEnvironment: r.UnionConfig.PlatformEnvironment,
+		Project:        utsa.Spec.Project,
+		Domain:         utsa.Spec.Domain,
+		Environment:    r.UnionConfig.Environment,
+		GCPProjectName: r.UnionConfig.GCPProjectName,
 		UTSAOwnerReference: &uniontypes.UTSAOwnerReference{
 			APIVersion: gvks[0].GroupVersion().String(),
 			Kind:       gvks[0].Kind,
