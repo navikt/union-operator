@@ -59,6 +59,8 @@ type UnionServiceAccount struct {
 
 type Host struct {
 	// +required
+	// +kubebuilder:validation:XValidation:rule="self != 'login.microsoftonline.com'",message="Host 'login.microsoftonline.com' is not handled by this configuration"
+	// +kubebuilder:validation:XValidation:rule="!self.endsWith('.googleapis.com')",message="*.googleapis.com hosts are not handled by this configuration"
 	Host string `json:"host"`
 	// +optional
 	Paths []string `json:"paths,omitempty"`
