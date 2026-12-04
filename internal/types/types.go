@@ -22,6 +22,7 @@ const (
 type UnionDataplaneConfig struct {
 	GCPProjectName         string                 `yaml:"gcpProjectName"`
 	FastRegistrationBucket string                 `yaml:"fastRegistrationBucket"`
+	Environment            string                 `yaml:"environment"`
 	DataBucket             string                 `yaml:"dataBucket"`
 	OnpremHostMapFilePath  string                 `yaml:"onpremHostMapFilePath"`
 	AllowlistHistory       AllowlistHistoryConfig `yaml:"allowlistHistory"`
@@ -69,6 +70,7 @@ type UnionEnv struct {
 	UTSAOwnerReference *UTSAOwnerReference
 	Project            string
 	Domain             string
+	Environment        string
 	GCPProjectName     string
 }
 
@@ -104,6 +106,10 @@ func (u *UnionEnv) UnionDataBucket() string {
 	projectDomain := fmt.Sprintf("%s/%s", u.Project, u.Domain)
 	hash := sha256.Sum256([]byte(projectDomain))
 	hashStr := hex.EncodeToString(hash[:2])
+
+	if u.Environment == "dev" {
+		return fmt.Sprintf("%s-union-nav-metadata-%s-%s-%s-%s-%s", u.Environment, u.Project, u.Domain, u.Environment, hashStr)
+	}
 
 	return fmt.Sprintf("union-nav-metadata-%s-%s-%s", u.Project, u.Domain, hashStr)
 }

@@ -1,5 +1,6 @@
 gcpProjectName: "nav-data-union-restricted-prod"
 fastRegistrationBucket: "restricted-prod-fast-registration"
+environment: "prod"
 dataBucket: "restricted-prod-data"
 onpremHostMapFilePath: "/etc/config/onprem-hostmap.yaml"
 allowlistHistory:
