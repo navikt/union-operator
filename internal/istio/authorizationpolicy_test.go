@@ -3,7 +3,7 @@ package istio
 import (
 	"testing"
 
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	istiosecuritymodels "istio.io/api/security/v1beta1"
 )
@@ -12,7 +12,7 @@ const testHostVG = "vg.no"
 
 func testServiceAccount() uniontypes.ServiceAccount {
 	return uniontypes.ServiceAccount{
-		UnionServiceAccount: datanavnov1.UnionServiceAccount{Name: "my-sa"},
+		ServiceAccount: allowlist.ServiceAccount{Name: "my-sa"},
 		UnionEnv: &uniontypes.UnionEnv{
 			Project: "my-project",
 			Domain:  "development",
@@ -22,7 +22,7 @@ func testServiceAccount() uniontypes.ServiceAccount {
 
 func TestNewAuthorizationPolicyHTTPS(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: testHostVG}
+	host := &allowlist.Host{Host: testHostVG}
 
 	ap, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host}, host.Host, "HTTPS", hostTypeLabelExternal)
 	if err != nil {
@@ -84,7 +84,7 @@ func TestNewAuthorizationPolicyHTTPS(t *testing.T) {
 
 func TestNewAuthorizationPolicyHTTPSWithPaths(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: "example.com", Paths: []string{"/api", "/v2"}}
+	host := &allowlist.Host{Host: "example.com", Paths: []string{"/api", "/v2"}}
 
 	ap, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host, Paths: host.Paths}, host.Host, "HTTPS", hostTypeLabelExternal)
 	if err != nil {
@@ -103,7 +103,7 @@ func TestNewAuthorizationPolicyHTTPSWithPaths(t *testing.T) {
 
 func TestNewAuthorizationPolicyTCP(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: "a01dbfl039.adeo.no"}
+	host := &allowlist.Host{Host: "a01dbfl039.adeo.no"}
 
 	ap, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host}, host.Host, "TCP", hostTypeLabelInternal)
 	if err != nil {
@@ -131,7 +131,7 @@ func TestNewAuthorizationPolicyTCP(t *testing.T) {
 // matching is case-insensitive, since the switch uses strings.ToUpper.
 func TestNewAuthorizationPolicyProtocolCaseInsensitive(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: testHostVG}
+	host := &allowlist.Host{Host: testHostVG}
 
 	for _, proto := range []string{"https", "Https", "HTTPS"} {
 		_, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host}, host.Host, proto, hostTypeLabelExternal)
@@ -143,7 +143,7 @@ func TestNewAuthorizationPolicyProtocolCaseInsensitive(t *testing.T) {
 
 func TestNewAuthorizationPolicyUnknownProtocolReturnsError(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: "example.com"}
+	host := &allowlist.Host{Host: "example.com"}
 
 	_, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host}, host.Host, "UDP", hostTypeLabelExternal)
 	if err == nil {
@@ -156,7 +156,7 @@ func TestNewAuthorizationPolicyUnknownProtocolReturnsError(t *testing.T) {
 // This is how the reconciler calls the function for on-prem VIPs.
 func TestNewAuthorizationPolicyVIPHost(t *testing.T) {
 	sa := testServiceAccount()
-	vipHost := &datanavnov1.Host{Host: "10.53.20.91"}
+	vipHost := &allowlist.Host{Host: "10.53.20.91"}
 	realHostname := "a01dbfl039.adeo.no"
 
 	ap, err := newAuthorizationPolicy(sa, &authPolicyData{Host: vipHost.Host, HostName: vipHost.Host}, realHostname, "TCP", hostTypeLabelInternal)

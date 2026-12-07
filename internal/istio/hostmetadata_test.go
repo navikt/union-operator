@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
@@ -23,7 +23,7 @@ const longTestHost = "tenant-with-a-deliberately-long-identifier.environment.api
 func TestHostResourceMetadataAndRouting(t *testing.T) {
 	for _, value := range []string{"api.example.com", strings.Repeat("a", 51) + ".example.com", longTestHost} {
 		t.Run(value, func(t *testing.T) {
-			host := datanavnov1.Host{Host: value, Paths: []string{"/api/*"}}
+			host := allowlist.Host{Host: value, Paths: []string{"/api/*"}}
 			se := newHTTPSServiceEntry(host)
 			vs := newVirtualServiceForExternalHost(&host)
 			to := newExternalHostDestinationRuleToGateway(host)
@@ -81,7 +81,7 @@ func TestHostResourceMetadataAndRouting(t *testing.T) {
 func hostTestClient(t *testing.T, objects ...client.Object) client.Client {
 	t.Helper()
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{datanavnov1.AddToScheme, istionetworking.AddToScheme, istiosecurity.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{istionetworking.AddToScheme, istiosecurity.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -119,12 +119,13 @@ func assertHostResourceCount(t *testing.T, c client.Client, host string, want in
 func TestLongExternalHostLookupAndCleanup(t *testing.T) {
 	ctx := context.Background()
 	sa := testServiceAccount()
-	sa.ExternalAllowlist = []datanavnov1.Host{{Host: "api.example.com"}, {Host: longTestHost}}
-	utsa := &datanavnov1.UnionTeamServiceAccounts{
-		ObjectMeta: metav1.ObjectMeta{Name: "host-test", Namespace: "default"},
-		Spec:       datanavnov1.UnionTeamServiceAccountsSpec{Project: sa.Project, Domain: sa.Domain, ServiceAccounts: []datanavnov1.UnionServiceAccount{sa.UnionServiceAccount}},
+	sa.ExternalAllowlist = []allowlist.Host{{Host: "api.example.com"}, {Host: longTestHost}}
+	utsa := uniontypes.TeamServiceAccounts{
+		ObjectMeta:      metav1.ObjectMeta{Name: "host-test", Namespace: "default"},
+		UnionEnv:        sa.UnionEnv,
+		ServiceAccounts: []uniontypes.ServiceAccount{sa},
 	}
-	c := hostTestClient(t, utsa)
+	c := hostTestClient(t)
 	r := Reconciler{Client: c}
 	for range 2 {
 		if err := r.EnsureExternalHosts(ctx, []uniontypes.ServiceAccount{sa}); err != nil {
@@ -138,27 +139,20 @@ func TestLongExternalHostLookupAndCleanup(t *testing.T) {
 	assertHostResourceCount(t, c, "api.example.com", 1)
 
 	// A second UTSA still using the long host must keep the shared resources alive.
-	shared := utsa.DeepCopy()
+	shared := uniontypes.TeamServiceAccounts{
+		UnionEnv: &uniontypes.UnionEnv{Project: "other-project", Domain: sa.Domain},
+		ServiceAccounts: []uniontypes.ServiceAccount{{
+			ServiceAccount: allowlist.ServiceAccount{Name: sa.Name, ExternalAllowlist: []allowlist.Host{{Host: longTestHost}}},
+		}},
+	}
 	shared.Name = "shared-host-test"
-	shared.ResourceVersion = ""
-	shared.Spec.Project = "other-project"
-	shared.Spec.ServiceAccounts[0].ExternalAllowlist = []datanavnov1.Host{{Host: longTestHost}}
-	if err := c.Create(ctx, shared); err != nil {
-		t.Fatal(err)
-	}
-	utsa.Spec.ServiceAccounts[0].ExternalAllowlist = []datanavnov1.Host{{Host: "api.example.com"}}
-	if err := c.Update(ctx, utsa); err != nil {
-		t.Fatal(err)
-	}
-	if err := r.CleanupUnusedHosts(ctx); err != nil {
+	utsa.ServiceAccounts[0].ExternalAllowlist = []allowlist.Host{{Host: "api.example.com"}}
+	if err := r.CleanupUnusedHosts(ctx, []uniontypes.TeamServiceAccounts{utsa, shared}); err != nil {
 		t.Fatal(err)
 	}
 	assertHostResourceCount(t, c, longTestHost, 1)
-	if err := c.Delete(ctx, shared); err != nil {
-		t.Fatal(err)
-	}
 	for range 2 {
-		if err := r.CleanupUnusedHosts(ctx); err != nil {
+		if err := r.CleanupUnusedHosts(ctx, []uniontypes.TeamServiceAccounts{utsa}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -176,7 +170,7 @@ func TestLongExternalHostLookupAndCleanup(t *testing.T) {
 func TestLongInternalParentHostCleanup(t *testing.T) {
 	ctx := context.Background()
 	sa := testServiceAccount()
-	sa.InternalAllowlist = []datanavnov1.Host{{Host: longTestHost}, {Host: "api.example.com"}}
+	sa.InternalAllowlist = []allowlist.Host{{Host: longTestHost}, {Host: "api.example.com"}}
 	r := Reconciler{Client: hostTestClient(t), OnpremHosts: uniontypes.OnpremHostMap{
 		longTestHost:      {Protocol: tcpProtocol, VIP: []string{"192.0.2.10"}},
 		"api.example.com": {Protocol: httpsProtocol},
@@ -198,9 +192,9 @@ func TestLongInternalParentHostCleanup(t *testing.T) {
 			t.Fatal("missing long parent-host annotation")
 		}
 	}
-	utsas := datanavnov1.UnionTeamServiceAccountsList{Items: []datanavnov1.UnionTeamServiceAccounts{{Spec: datanavnov1.UnionTeamServiceAccountsSpec{
-		Project: sa.Project, Domain: sa.Domain, ServiceAccounts: []datanavnov1.UnionServiceAccount{sa.UnionServiceAccount},
-	}}}}
+	utsas := []uniontypes.TeamServiceAccounts{{
+		UnionEnv: sa.UnionEnv, ServiceAccounts: []uniontypes.ServiceAccount{sa},
+	}}
 	if err := r.cleanupInternalHosts(ctx, utsas); err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +203,7 @@ func TestLongInternalParentHostCleanup(t *testing.T) {
 			t.Fatalf("deleted an internal host still in use: %v", err)
 		}
 	}
-	utsas.Items[0].Spec.ServiceAccounts[0].InternalAllowlist = []datanavnov1.Host{{Host: "api.example.com"}}
+	utsas[0].ServiceAccounts[0].InternalAllowlist = []allowlist.Host{{Host: "api.example.com"}}
 	for range 2 {
 		if err := r.cleanupInternalHosts(ctx, utsas); err != nil {
 			t.Fatal(err)

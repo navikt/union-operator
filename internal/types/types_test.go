@@ -4,12 +4,12 @@ import (
 	"strings"
 	"testing"
 
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 )
 
 func makeServiceAccount(name, domain, project, gcpProject string) ServiceAccount {
 	return ServiceAccount{
-		UnionServiceAccount: datanavnov1.UnionServiceAccount{Name: name},
+		ServiceAccount: allowlist.ServiceAccount{Name: name},
 		UnionEnv: &UnionEnv{
 			Domain:         domain,
 			Project:        project,

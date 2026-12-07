@@ -5,11 +5,12 @@ import (
 	"testing"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	istionetworkingmodels "istio.io/api/networking/v1beta1"
 )
 
 func TestNewExternalHostDestinationRuleToGateway(t *testing.T) {
-	host := datanavnov1.Host{Host: "vg.no"}
+	host := allowlist.Host{Host: "vg.no"}
 	dr := newExternalHostDestinationRuleToGateway(host)
 
 	if dr.Name != "vg-no-to-gateway" {
@@ -65,7 +66,7 @@ func TestNewExternalHostDestinationRuleToGateway(t *testing.T) {
 }
 
 func TestNewExternalHostDestinationRuleFromGateway(t *testing.T) {
-	host := datanavnov1.Host{Host: "vg.no"}
+	host := allowlist.Host{Host: "vg.no"}
 	dr := newExternalHostDestinationRuleFromGateway(host)
 
 	if dr.Name != "vg-no-from-gateway" {

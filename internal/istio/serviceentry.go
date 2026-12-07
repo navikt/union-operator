@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	istionetworkingmodels "istio.io/api/networking/v1beta1"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -27,7 +28,7 @@ func (r *Reconciler) createServiceEntry(ctx context.Context, se *istionetworking
 	return r.Create(ctx, se)
 }
 
-func newHTTPSServiceEntry(host datanavnov1.Host) *istionetworking.ServiceEntry {
+func newHTTPSServiceEntry(host allowlist.Host) *istionetworking.ServiceEntry {
 	return &istionetworking.ServiceEntry{
 		ObjectMeta: v1.ObjectMeta{
 			Name:        host.Name(),

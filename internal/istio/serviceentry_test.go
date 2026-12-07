@@ -4,11 +4,12 @@ import (
 	"testing"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	istionetworkingmodels "istio.io/api/networking/v1beta1"
 )
 
 func TestNewServiceEntryForExternalHost(t *testing.T) {
-	host := datanavnov1.Host{Host: "data.nav.no"}
+	host := allowlist.Host{Host: "data.nav.no"}
 
 	se := newHTTPSServiceEntry(host)
 

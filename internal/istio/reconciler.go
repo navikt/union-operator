@@ -3,7 +3,7 @@ package istio
 import (
 	"context"
 
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -150,7 +150,7 @@ func (r *Reconciler) EnsureAuthorizationPolicies(ctx context.Context, serviceAcc
 					return err
 				}
 				for _, vip := range hostData.VIP {
-					vipHost := datanavnov1.Host{Host: vip}
+					vipHost := allowlist.Host{Host: vip}
 					if err := r.ensureAuthorizationPolicyForHost(ctx, sa, &authPolicyData{Host: vipHost.Host, HostName: vipHost.Host, Paths: vipHost.Paths}, &host.Host, hostData.Protocol, hostTypeLabelInternal); err != nil {
 						return err
 					}

@@ -4,10 +4,11 @@ import (
 	"testing"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 )
 
 func TestNewVirtualServiceForExternalHost(t *testing.T) {
-	host := datanavnov1.Host{Host: "vg.no"}
+	host := allowlist.Host{Host: "vg.no"}
 	vs := newVirtualServiceForExternalHost(&host)
 
 	if vs.Name != host.Name() {
@@ -77,7 +78,7 @@ func TestNewVirtualServiceForExternalHost(t *testing.T) {
 // and the to-gateway DestinationRule subset definition drifting apart. If they
 // diverge, Istio will silently drop traffic.
 func TestSubsetNameConsistency(t *testing.T) {
-	host := datanavnov1.Host{Host: "vg.no"}
+	host := allowlist.Host{Host: "vg.no"}
 	dr := newExternalHostDestinationRuleToGateway(host)
 	vs := newVirtualServiceForExternalHost(&host)
 

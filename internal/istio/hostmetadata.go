@@ -1,6 +1,6 @@
 package istio
 
-import datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+import "github.com/navikt/union-operator/internal/allowlist"
 
 const (
 	hostAnnotation       = "union.nav.no/host"
@@ -8,7 +8,7 @@ const (
 )
 
 func hostLabelValue(host string) string {
-	return (datanavnov1.Host{Host: host}).LabelValue()
+	return (allowlist.Host{Host: host}).LabelValue()
 }
 
 // Only new long-host resources need annotations; preserve short-host metadata.

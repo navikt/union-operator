@@ -4,6 +4,7 @@ import (
 	"context"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	istionetworkingmodels "istio.io/api/networking/v1beta1"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,7 +25,7 @@ func (r *Reconciler) virtualServiceExists(ctx context.Context, hostName string) 
 	return true, nil
 }
 
-func newVirtualServiceForExternalHost(host *datanavnov1.Host) *istionetworking.VirtualService {
+func newVirtualServiceForExternalHost(host *allowlist.Host) *istionetworking.VirtualService {
 	return &istionetworking.VirtualService{
 		ObjectMeta: v1.ObjectMeta{
 			Name:        host.Name(),

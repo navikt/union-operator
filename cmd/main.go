@@ -36,12 +36,14 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	istio "istio.io/client-go/pkg/apis/networking/v1beta1"
+	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
+
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	datanavnov1alpha2 "github.com/navikt/union-operator/api/v1alpha2"
 	"github.com/navikt/union-operator/internal/controller"
 	"github.com/navikt/union-operator/internal/persist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
-	istio "istio.io/client-go/pkg/apis/networking/v1beta1"
-	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -57,6 +59,7 @@ func init() {
 	utilruntime.Must(istio.AddToScheme(scheme))
 	utilruntime.Must(istiosecurity.AddToScheme(scheme))
 	utilruntime.Must(uniontypes.AddToScheme(scheme))
+	utilruntime.Must(datanavnov1alpha2.AddToScheme(scheme))
 	// +kubebuilder:scaffold:scheme
 }
 
@@ -214,7 +217,6 @@ func main() {
 
 	if err := (&controller.UnionTeamServiceAccountsReconciler{
 		Client:      mgr.GetClient(),
-		Scheme:      mgr.GetScheme(),
 		OnpremHosts: onpremHosts,
 		UnionConfig: unionConfig,
 		Persister:   persister,

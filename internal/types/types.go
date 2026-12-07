@@ -7,6 +7,7 @@ import (
 	"os"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	"go.yaml.in/yaml/v2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -57,8 +58,16 @@ type UTSAOwnerReference struct {
 }
 
 type ServiceAccount struct {
-	datanavnov1.UnionServiceAccount
+	allowlist.ServiceAccount
+	// CloudSQL is populated only by the v1alpha1 adapter.
+	CloudSQL []datanavnov1.CloudSQLInstance
 	*UnionEnv
+}
+
+type TeamServiceAccounts struct {
+	metav1.ObjectMeta
+	*UnionEnv
+	ServiceAccounts []ServiceAccount
 }
 
 func (s *ServiceAccount) AKImagePullSecretName() string {
@@ -89,15 +98,15 @@ func (u *UnionEnv) Namespace() string {
 	return fmt.Sprintf("%s-%s", u.Project, u.Domain)
 }
 
-func (u *UnionEnv) ServiceAccount(sa datanavnov1.UnionServiceAccount) ServiceAccount {
+func (u *UnionEnv) ServiceAccount(sa allowlist.ServiceAccount) ServiceAccount {
 	return ServiceAccount{
-		UnionServiceAccount: sa,
-		UnionEnv:            u,
+		ServiceAccount: sa,
+		UnionEnv:       u,
 	}
 }
 
 func (u *UnionEnv) ServiceAccountByName(name string) ServiceAccount {
-	return u.ServiceAccount(datanavnov1.UnionServiceAccount{Name: name})
+	return u.ServiceAccount(allowlist.ServiceAccount{Name: name})
 }
 
 func (u *UnionEnv) UnionDataBucket() string {

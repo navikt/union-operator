@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	"istio.io/api/networking/v1alpha3"
 	istionetworkingmodels "istio.io/api/networking/v1beta1"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
@@ -40,7 +41,7 @@ func (r *Reconciler) destinationRuleFromGatewayExists(ctx context.Context, hostN
 	return len(dr.Items) > 0, nil
 }
 
-func newExternalHostDestinationRuleToGateway(host datanavnov1.Host) *istionetworking.DestinationRule {
+func newExternalHostDestinationRuleToGateway(host allowlist.Host) *istionetworking.DestinationRule {
 	return newDestinationRuleWithSubset(
 		fmt.Sprintf("%s-to-gateway", host.Name()),
 		egressToGatewayLabel,
@@ -58,7 +59,7 @@ func newExternalHostDestinationRuleToGateway(host datanavnov1.Host) *istionetwor
 		})
 }
 
-func newExternalHostDestinationRuleFromGateway(host datanavnov1.Host) *istionetworking.DestinationRule {
+func newExternalHostDestinationRuleFromGateway(host allowlist.Host) *istionetworking.DestinationRule {
 	return newDestinationRule(
 		fmt.Sprintf("%s-from-gateway", host.Name()),
 		egressFromGatewayLabel,

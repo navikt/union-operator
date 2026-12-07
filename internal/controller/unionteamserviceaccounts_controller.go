@@ -20,13 +20,13 @@ import (
 	"context"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/adapter"
 	"github.com/navikt/union-operator/internal/istio"
 	"github.com/navikt/union-operator/internal/persist"
 	"github.com/navikt/union-operator/internal/serviceaccount"
@@ -40,7 +40,6 @@ const (
 // UnionTeamServiceAccountsReconciler reconciles a UnionTeamServiceAccounts object
 type UnionTeamServiceAccountsReconciler struct {
 	client.Client
-	Scheme      *runtime.Scheme
 	OnpremHosts uniontypes.OnpremHostMap
 	UnionConfig *uniontypes.UnionDataplaneConfig
 	Persister   persist.AllowlistPersister
@@ -69,12 +68,6 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 		OnpremHosts: r.OnpremHosts,
 	}
 
-	saReconciler := serviceaccount.Reconciler{
-		Client:                 r.Client,
-		FastRegistrationBucket: r.UnionConfig.FastRegistrationBucket,
-		DataBucket:             r.UnionConfig.DataBucket,
-	}
-
 	utsa := &datanavnov1.UnionTeamServiceAccounts{}
 	err := r.Get(ctx, req.NamespacedName, utsa)
 	if err != nil {
@@ -86,37 +79,14 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 		return ctrl.Result{}, err
 	}
 
-	// The API server strips TypeMeta on Get responses, so utsa.APIVersion and
-	// utsa.Kind are always empty. Derive the GVK from the scheme instead.
-	gvks, _, err := r.Scheme.ObjectKinds(utsa)
-	if err != nil || len(gvks) == 0 {
-		log.Error(err, "Failed to determine GVK for UnionTeamServiceAccounts")
-		return ctrl.Result{}, err
-	}
-
-	unionEnv := &uniontypes.UnionEnv{
-		Project:        utsa.Spec.Project,
-		Domain:         utsa.Spec.Domain,
-		GCPProjectName: r.UnionConfig.GCPProjectName,
-		UTSAOwnerReference: &uniontypes.UTSAOwnerReference{
-			APIVersion: gvks[0].GroupVersion().String(),
-			Kind:       gvks[0].Kind,
-			Name:       utsa.Name,
-			UID:        utsa.UID,
-		},
-	}
-
-	serviceAccounts := make([]uniontypes.ServiceAccount, 0, len(utsa.Spec.ServiceAccounts))
-	for _, sa := range utsa.Spec.ServiceAccounts {
-		serviceAccounts = append(serviceAccounts, unionEnv.ServiceAccount(sa))
-	}
+	desired := adapter.FromV1Alpha1(utsa, r.UnionConfig.GCPProjectName)
 
 	// Handle deletion: clean up all cross-namespace resources before allowing CR removal.
 	if !utsa.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(utsa, unionFinalizer) {
 			log.Info("Running finalizer cleanup", "project", utsa.Spec.Project, "domain", utsa.Spec.Domain)
 
-			if err := istioReconciler.CleanupAllResources(ctx, utsa); err != nil {
+			if err := istioReconciler.CleanupAllResources(ctx, desired); err != nil {
 				log.Error(err, "Failed to run finalizer cleanup")
 				return ctrl.Result{}, err
 			}
@@ -141,34 +111,60 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 		}
 	}
 
-	// Normal reconciliation.
-	if err := r.Persister.PersistAllowlist(ctx, utsa); err != nil {
-		log.Error(err, "Failed to persist allow list")
-		return ctrl.Result{}, err
+	return ctrl.Result{}, r.reconcileDesiredState(ctx, desired)
+}
+
+func (r *UnionTeamServiceAccountsReconciler) reconcileDesiredState(ctx context.Context, desired *uniontypes.TeamServiceAccounts) error {
+	log := logf.FromContext(ctx)
+	istioReconciler := istio.Reconciler{
+		Client:      r.Client,
+		OnpremHosts: r.OnpremHosts,
 	}
-	if err := saReconciler.CreateOrUpdateServiceAccounts(ctx, unionEnv, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := saReconciler.CleanupRemovedServiceAccounts(ctx, unionEnv, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := istioReconciler.EnsureExternalHosts(ctx, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := istioReconciler.EnsureCloudSQLHosts(ctx, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := istioReconciler.EnsureAuthorizationPolicies(ctx, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := istioReconciler.CleanupRemovedServiceAccountAuthzPolicies(ctx, utsa); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := istioReconciler.CleanupUnusedHosts(ctx); err != nil {
-		return ctrl.Result{}, err
+	saReconciler := serviceaccount.Reconciler{
+		Client:                 r.Client,
+		FastRegistrationBucket: r.UnionConfig.FastRegistrationBucket,
+		DataBucket:             r.UnionConfig.DataBucket,
 	}
 
-	return ctrl.Result{}, nil
+	if err := r.Persister.PersistAllowlist(ctx, desired); err != nil {
+		log.Error(err, "Failed to persist allow list")
+		return err
+	}
+	if err := saReconciler.CreateOrUpdateServiceAccounts(ctx, desired.UnionEnv, desired.ServiceAccounts); err != nil {
+		return err
+	}
+	if err := saReconciler.CleanupRemovedServiceAccounts(ctx, desired.UnionEnv, desired.ServiceAccounts); err != nil {
+		return err
+	}
+	if err := istioReconciler.EnsureExternalHosts(ctx, desired.ServiceAccounts); err != nil {
+		return err
+	}
+	if err := istioReconciler.EnsureCloudSQLHosts(ctx, desired.ServiceAccounts); err != nil {
+		return err
+	}
+	if err := istioReconciler.EnsureAuthorizationPolicies(ctx, desired.ServiceAccounts); err != nil {
+		return err
+	}
+	if err := istioReconciler.CleanupRemovedServiceAccountAuthzPolicies(ctx, desired); err != nil {
+		return err
+	}
+	teams, err := r.listDesiredStates(ctx)
+	if err != nil {
+		return err
+	}
+	return istioReconciler.CleanupUnusedHosts(ctx, teams)
+}
+
+func (r *UnionTeamServiceAccountsReconciler) listDesiredStates(ctx context.Context) ([]uniontypes.TeamServiceAccounts, error) {
+	var utsas datanavnov1.UnionTeamServiceAccountsList
+	if err := r.List(ctx, &utsas); err != nil {
+		return nil, err
+	}
+	teams := make([]uniontypes.TeamServiceAccounts, 0, len(utsas.Items))
+	for _, item := range utsas.Items {
+		teams = append(teams, *adapter.FromV1Alpha1(&item, r.UnionConfig.GCPProjectName))
+	}
+	return teams, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.
