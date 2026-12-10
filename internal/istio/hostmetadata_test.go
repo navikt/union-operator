@@ -9,6 +9,7 @@ import (
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -81,7 +82,7 @@ func TestHostResourceMetadataAndRouting(t *testing.T) {
 func hostTestClient(t *testing.T, objects ...client.Object) client.Client {
 	t.Helper()
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{istionetworking.AddToScheme, istiosecurity.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{istionetworking.AddToScheme, istiosecurity.AddToScheme, corev1.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
@@ -140,7 +141,10 @@ func TestLongExternalHostLookupAndCleanup(t *testing.T) {
 
 	// A second UTSA still using the long host must keep the shared resources alive.
 	shared := uniontypes.TeamServiceAccounts{
-		UnionEnv: &uniontypes.UnionEnv{Project: "other-project", Domain: sa.Domain},
+		UnionEnv: &uniontypes.UnionEnv{
+			Project: "other-project", Domain: sa.Domain,
+			UTSAOwnerReference: &uniontypes.UTSAOwnerReference{UID: "shared-utsa-uid"},
+		},
 		ServiceAccounts: []uniontypes.ServiceAccount{{
 			ServiceAccount: allowlist.ServiceAccount{Name: sa.Name, ExternalAllowlist: []allowlist.Host{{Host: longTestHost}}},
 		}},

@@ -3,6 +3,7 @@ package istio
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -11,6 +12,7 @@ import (
 	"istio.io/api/networking/v1alpha3"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
@@ -49,43 +51,10 @@ func (r *Reconciler) CleanupUnusedHosts(ctx context.Context, utsas []uniontypes.
 	return nil
 }
 
-// CleanupUTSAServiceAccountAuthzPolicies deletes AuthorizationPolicies in the istio-egress namespace
-// as part of the removal of a UnionTeamServiceAccounts CR.
-// All authorization policies whose "service-account" label matches service accounts in
-// the UnionTeamServiceAccounts CR being removed is deleted.
+// CleanupUTSAServiceAccountAuthzPolicies also removes owned policies for accounts
+// that were removed from the spec before the UTSA was deleted.
 func (r *Reconciler) CleanupUTSAServiceAccountAuthzPolicies(ctx context.Context, utsa *uniontypes.TeamServiceAccounts) error {
-	log := logf.FromContext(ctx)
-
-	var errs []error
-	for _, sa := range utsa.ServiceAccounts {
-		apList := &istiosecurity.AuthorizationPolicyList{}
-		if err := r.List(ctx, apList, inEgressNamespace(), client.MatchingLabels{
-			"project":         utsa.Project,
-			"domain":          utsa.Domain,
-			"service-account": sa.Name,
-		}); err != nil {
-			return err
-		}
-
-		for _, ap := range apList.Items {
-			if err := r.Delete(ctx, ap); err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				errs = append(errs, err)
-				continue
-			}
-			log.Info("Deleted orphaned AuthorizationPolicy for removed ServiceAccount",
-				"name", ap.Name,
-				"namespace", ap.Namespace,
-				"serviceAccount", sa.Name,
-				"project", utsa.Project,
-				"domain", utsa.Domain,
-			)
-		}
-	}
-
-	return errors.Join(errs...)
+	return r.cleanupOwnedServiceAccountAuthzPolicies(ctx, utsa, nil)
 }
 
 // CleanupRemovedServiceAccountAuthzPolicies deletes AuthorizationPolicies in the
@@ -94,17 +63,43 @@ func (r *Reconciler) CleanupUTSAServiceAccountAuthzPolicies(ctx context.Context,
 // internal host-type policies, which are otherwise orphaned when a service
 // account is removed from the spec.
 func (r *Reconciler) CleanupRemovedServiceAccountAuthzPolicies(ctx context.Context, utsa *uniontypes.TeamServiceAccounts) error {
-	log := logf.FromContext(ctx)
-
 	currentSAs := make(map[string]struct{}, len(utsa.ServiceAccounts))
 	for _, sa := range utsa.ServiceAccounts {
 		currentSAs[sa.Name] = struct{}{}
 	}
+	return r.cleanupOwnedServiceAccountAuthzPolicies(ctx, utsa, currentSAs)
+}
+
+func (r *Reconciler) cleanupOwnedServiceAccountAuthzPolicies(
+	ctx context.Context,
+	utsa *uniontypes.TeamServiceAccounts,
+	keep map[string]struct{},
+) error {
+	env := utsa.UnionEnv
+	if env.OwnerUID() == "" {
+		return fmt.Errorf("could not clean up AuthorizationPolicies without a UTSA UID")
+	}
+	accounts := &corev1.ServiceAccountList{}
+	if err := r.List(ctx, accounts, client.InNamespace(env.Namespace())); err != nil {
+		return err
+	}
+	owned := make(map[string]struct{}, len(accounts.Items))
+	for _, sa := range utsa.ServiceAccounts {
+		owned[sa.Name] = struct{}{}
+	}
+	for _, account := range accounts.Items {
+		if env.Owns(&account) {
+			owned[account.Name] = struct{}{}
+		} else {
+			delete(owned, account.Name)
+		}
+	}
 
 	apList := &istiosecurity.AuthorizationPolicyList{}
 	if err := r.List(ctx, apList, inEgressNamespace(), client.MatchingLabels{
-		"project": utsa.Project,
-		"domain":  utsa.Domain,
+		"project":      env.Project,
+		"domain":       env.Domain,
+		managedByLabel: managedByValue,
 	}); err != nil {
 		return err
 	}
@@ -112,25 +107,29 @@ func (r *Reconciler) CleanupRemovedServiceAccountAuthzPolicies(ctx context.Conte
 	var errs []error
 	for _, ap := range apList.Items {
 		saName := ap.Labels["service-account"]
-		if saName == "" {
+		if _, ok := keep[saName]; ok {
 			continue
 		}
-		if _, ok := currentSAs[saName]; ok {
+		if _, ok := owned[saName]; !ok {
+			logf.FromContext(ctx).V(1).Info("Skipped AuthorizationPolicy without a ServiceAccount owned by this UTSA",
+				"name", ap.Name, "serviceAccount", saName, "project", env.Project, "domain", env.Domain)
 			continue
 		}
-		if err := r.Delete(ctx, ap); err != nil {
+		if err := r.Delete(ctx, ap, client.Preconditions{
+			UID: new(ap.UID), ResourceVersion: new(ap.ResourceVersion),
+		}); err != nil {
 			if apierrors.IsNotFound(err) {
 				continue
 			}
 			errs = append(errs, err)
 			continue
 		}
-		log.Info("Deleted orphaned AuthorizationPolicy for removed ServiceAccount",
+		logf.FromContext(ctx).Info("Deleted orphaned AuthorizationPolicy for removed ServiceAccount",
 			"name", ap.Name,
 			"namespace", ap.Namespace,
 			"serviceAccount", saName,
-			"project", utsa.Project,
-			"domain", utsa.Domain,
+			"project", env.Project,
+			"domain", env.Domain,
 		)
 	}
 
@@ -146,6 +145,7 @@ func (r *Reconciler) cleanupInternalHosts(ctx context.Context, utsas []uniontype
 				"domain":          utsa.Domain,
 				"service-account": sa.Name,
 				"host-type":       hostTypeLabelInternal,
+				managedByLabel:    managedByValue,
 			})
 			if err != nil {
 				return err
@@ -153,7 +153,9 @@ func (r *Reconciler) cleanupInternalHosts(ctx context.Context, utsas []uniontype
 
 			for _, host := range hosts.Items {
 				if !containsHost(host, sa.InternalAllowlist) {
-					if err := r.Delete(ctx, host); err != nil {
+					if err := r.Delete(ctx, host, client.Preconditions{
+						UID: new(host.UID), ResourceVersion: new(host.ResourceVersion),
+					}); err != nil && !apierrors.IsNotFound(err) {
 						return err
 					}
 				}

@@ -81,6 +81,18 @@ type UnionEnv struct {
 	GCPProjectName     string
 }
 
+func (u *UnionEnv) OwnerUID() types.UID {
+	if u == nil || u.UTSAOwnerReference == nil {
+		return ""
+	}
+	return u.UTSAOwnerReference.UID
+}
+
+func (u *UnionEnv) Owns(obj metav1.Object) bool {
+	owner := metav1.GetControllerOf(obj)
+	return u.OwnerUID() != "" && owner != nil && owner.UID == u.OwnerUID() && owner.Kind == UTSAKind
+}
+
 func (s *UnionEnv) OwnerReferences() []metav1.OwnerReference {
 	return []metav1.OwnerReference{
 		{

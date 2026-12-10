@@ -90,6 +90,11 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 				log.Error(err, "Failed to run finalizer cleanup")
 				return ctrl.Result{}, err
 			}
+			saReconciler := serviceaccount.Reconciler{Client: r.Client}
+			if err := saReconciler.CleanupAllResources(ctx, desired.UnionEnv); err != nil {
+				log.Error(err, "Failed to clean up owned service account resources")
+				return ctrl.Result{}, err
+			}
 
 			controllerutil.RemoveFinalizer(utsa, unionFinalizer)
 			if err := r.Update(ctx, utsa); err != nil {
@@ -130,10 +135,11 @@ func (r *UnionTeamServiceAccountsReconciler) reconcileDesiredState(ctx context.C
 		log.Error(err, "Failed to persist allow list")
 		return err
 	}
-	if err := saReconciler.CreateOrUpdateServiceAccounts(ctx, desired.UnionEnv, desired.ServiceAccounts); err != nil {
+	// Removed accounts still carry the ownership needed to scope policy cleanup.
+	if err := istioReconciler.CleanupRemovedServiceAccountAuthzPolicies(ctx, desired); err != nil {
 		return err
 	}
-	if err := saReconciler.CleanupRemovedServiceAccounts(ctx, desired.UnionEnv, desired.ServiceAccounts); err != nil {
+	if err := saReconciler.CreateOrUpdateServiceAccounts(ctx, desired.UnionEnv, desired.ServiceAccounts); err != nil {
 		return err
 	}
 	if err := istioReconciler.EnsureExternalHosts(ctx, desired.ServiceAccounts); err != nil {
@@ -143,9 +149,6 @@ func (r *UnionTeamServiceAccountsReconciler) reconcileDesiredState(ctx context.C
 		return err
 	}
 	if err := istioReconciler.EnsureAuthorizationPolicies(ctx, desired.ServiceAccounts); err != nil {
-		return err
-	}
-	if err := istioReconciler.CleanupRemovedServiceAccountAuthzPolicies(ctx, desired); err != nil {
 		return err
 	}
 	teams, err := r.listDesiredStates(ctx)

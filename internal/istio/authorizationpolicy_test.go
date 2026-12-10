@@ -1,14 +1,38 @@
 package istio
 
 import (
+	"context"
 	"testing"
 
 	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	istiosecuritymodels "istio.io/api/security/v1beta1"
+	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
 )
 
 const testHostVG = "vg.no"
+
+func TestEnsureAuthorizationPoliciesReusesExistingLabels(t *testing.T) {
+	sa := testServiceAccount()
+	sa.UTSAOwnerReference = nil
+	sa.ExternalAllowlist = []allowlist.Host{{Host: testHostVG}}
+	policy, err := newAuthorizationPolicy(sa, &authPolicyData{Host: testHostVG, HostName: testHostVG},
+		testHostVG, httpsProtocol, hostTypeLabelExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Reconciler{Client: hostTestClient(t, policy)}
+	if err := r.EnsureAuthorizationPolicies(context.Background(), []uniontypes.ServiceAccount{sa}); err != nil {
+		t.Fatal(err)
+	}
+	policies := &istiosecurity.AuthorizationPolicyList{}
+	if err := r.List(context.Background(), policies, inEgressNamespace()); err != nil {
+		t.Fatal(err)
+	}
+	if len(policies.Items) != 1 {
+		t.Fatalf("expected existing policy to be reused, got %d policies", len(policies.Items))
+	}
+}
 
 func testServiceAccount() uniontypes.ServiceAccount {
 	return uniontypes.ServiceAccount{
@@ -16,6 +40,12 @@ func testServiceAccount() uniontypes.ServiceAccount {
 		UnionEnv: &uniontypes.UnionEnv{
 			Project: "my-project",
 			Domain:  "development",
+			UTSAOwnerReference: &uniontypes.UTSAOwnerReference{
+				APIVersion: "data.nav.no/v1alpha1",
+				Kind:       uniontypes.UTSAKind,
+				Name:       "test-utsa",
+				UID:        "test-utsa-uid",
+			},
 		},
 	}
 }
