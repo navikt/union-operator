@@ -55,6 +55,7 @@ func TestFlatAllowlistSchema(t *testing.T) {
 	for _, tt := range []struct {
 		name  string
 		host  string
+		entry map[string]any
 		valid bool
 	}{
 		{name: "hostname", host: "api.example.com", valid: true},
@@ -70,18 +71,34 @@ func TestFlatAllowlistSchema(t *testing.T) {
 		{name: "scheme", host: "https://api.example.com"},
 		{name: "port", host: "api.example.com:3307"},
 		{name: "long label", host: strings.Repeat("a", 64) + ".example.com"},
+		{name: "TCP hostname", entry: map[string]any{"host": "snowflake.example.com", "protocol": "tcp", "ports": []any{int64(443)}}, valid: true},
+		{name: "TCP IP", entry: map[string]any{"ip": "192.0.2.1", "protocol": "tcp", "ports": []any{int64(5432), int64(5433)}}, valid: true},
+		{name: "TCP IPv6", entry: map[string]any{"ip": "2001:db8::1", "protocol": "tcp", "ports": []any{int64(5432)}}, valid: true},
+		{name: "host and IP", entry: map[string]any{"host": "api.example.com", "ip": "192.0.2.1", "protocol": "tcp", "ports": []any{int64(443)}}},
+		{name: "missing destination", entry: map[string]any{}},
+		{name: "IP in hostname field", host: "192.0.2.1"},
+		{name: "invalid IP", entry: map[string]any{"ip": "192.0.2.256", "protocol": "tcp", "ports": []any{int64(443)}}},
+		{name: "IP without ports", entry: map[string]any{"ip": "192.0.2.1", "protocol": "tcp"}},
+		{name: "IP without protocol", entry: map[string]any{"ip": "192.0.2.1", "ports": []any{int64(443)}}},
+		{name: "empty ports", entry: map[string]any{"host": "api.example.com", "protocol": "tcp", "ports": []any{}}},
+		{name: "zero port", entry: map[string]any{"host": "api.example.com", "protocol": "tcp", "ports": []any{int64(0)}}},
+		{name: "port above range", entry: map[string]any{"host": "api.example.com", "protocol": "tcp", "ports": []any{int64(65536)}}},
+		{name: "TCP with paths", entry: map[string]any{"host": "api.example.com", "protocol": "tcp", "ports": []any{int64(443)}, "paths": []any{"/api"}}},
+		{name: "explicit HTTP", entry: map[string]any{"host": "api.example.com", "protocol": "http"}, valid: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			entry := tt.entry
+			if entry == nil {
+				entry = map[string]any{"host": tt.host, "paths": []any{"/api/*"}}
+			}
 			obj := map[string]any{
 				"apiVersion": GroupVersion.String(), "kind": "UnionTeamServiceAccounts",
 				"metadata": map[string]any{"name": "test"},
 				"spec": map[string]any{
 					"project": "project", "domain": "dev",
 					"serviceAccounts": []any{map[string]any{
-						"name": "worker",
-						"allowlist": []any{map[string]any{
-							"host": tt.host, "paths": []any{"/api/*"},
-						}},
+						"name":      "worker",
+						"allowlist": []any{entry},
 					}},
 				},
 			}
