@@ -129,13 +129,17 @@ func TestInternalHostCleanupDoesNotDeleteForeignPolicies(t *testing.T) {
 	unowned := owned.DeepCopy()
 	unowned.Name += "-unowned"
 	delete(unowned.Labels, managedByLabel)
-	r := Reconciler{Client: hostTestClient(t, owned, foreign, unowned)}
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: "shared-name", Namespace: env.Namespace(), OwnerReferences: env.OwnerReferences(),
+	}}
+	r := Reconciler{Client: hostTestClient(t, owned, foreign, unowned, account)}
 	err := r.cleanupInternalHosts(ctx, []uniontypes.TeamServiceAccounts{{
 		UnionEnv: env, ServiceAccounts: []uniontypes.ServiceAccount{env.ServiceAccountByName("shared-name")},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	if err := r.Get(ctx, client.ObjectKeyFromObject(owned), &istiosecurity.AuthorizationPolicy{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("owned obsolete policy was not deleted: %v", err)
 	}
@@ -143,5 +147,26 @@ func TestInternalHostCleanupDoesNotDeleteForeignPolicies(t *testing.T) {
 		if err := r.Get(ctx, client.ObjectKeyFromObject(policy), &istiosecurity.AuthorizationPolicy{}); err != nil {
 			t.Fatalf("foreign or unowned policy was deleted: %v", err)
 		}
+	}
+}
+
+func TestInternalHostCleanupSkipsConflictingUTSA(t *testing.T) {
+	ctx := context.Background()
+	env := testServiceAccount().UnionEnv
+	policy := cleanupTestPolicy(t, "shared-name", env)
+	policy.Labels["host-type"] = hostTypeLabelInternal
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: "shared-name", Namespace: env.Namespace(), OwnerReferences: env.OwnerReferences(),
+	}}
+	contender := *env
+	contender.UTSAOwnerReference = &uniontypes.UTSAOwnerReference{UID: "contender"}
+	r := Reconciler{Client: hostTestClient(t, policy, account)}
+	if err := r.cleanupInternalHosts(ctx, []uniontypes.TeamServiceAccounts{{
+		UnionEnv: &contender, ServiceAccounts: []uniontypes.ServiceAccount{contender.ServiceAccountByName(account.Name)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(policy), &istiosecurity.AuthorizationPolicy{}); err != nil {
+		t.Fatalf("conflicting UTSA deleted the owner's policy: %v", err)
 	}
 }

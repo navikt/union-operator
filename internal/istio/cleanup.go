@@ -139,6 +139,18 @@ func (r *Reconciler) cleanupOwnedServiceAccountAuthzPolicies(
 func (r *Reconciler) cleanupInternalHosts(ctx context.Context, utsas []uniontypes.TeamServiceAccounts) error {
 	for _, utsa := range utsas {
 		for _, sa := range utsa.ServiceAccounts {
+			account := &corev1.ServiceAccount{}
+			if err := r.Get(ctx, types.NamespacedName{
+				Name: sa.Name, Namespace: utsa.UnionEnv.Namespace(),
+			}, account); err != nil {
+				if apierrors.IsNotFound(err) {
+					continue
+				}
+				return err
+			}
+			if !utsa.Owns(account) {
+				continue
+			}
 			hosts := &istiosecurity.AuthorizationPolicyList{}
 			err := r.List(ctx, hosts, inEgressNamespace(), client.MatchingLabels{
 				"project":         utsa.Project,

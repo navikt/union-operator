@@ -18,8 +18,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -116,7 +119,35 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 		}
 	}
 
-	return ctrl.Result{}, r.reconcileDesiredState(ctx, desired)
+	err = r.reconcileDesiredState(ctx, desired)
+	return ctrl.Result{}, errors.Join(err, r.updateOwnershipConflictStatus(ctx, utsa, err))
+}
+
+func (r *UnionTeamServiceAccountsReconciler) updateOwnershipConflictStatus(
+	ctx context.Context,
+	utsa *datanavnov1.UnionTeamServiceAccounts,
+	reconcileErr error,
+) error {
+	var conflict *serviceaccount.OwnershipConflictError
+	hasConflict := errors.As(reconcileErr, &conflict)
+	if !hasConflict && (reconcileErr != nil || meta.FindStatusCondition(utsa.Status.Conditions, "Degraded") == nil) {
+		return nil
+	}
+	condition := metav1.Condition{
+		Type: "Degraded", Status: metav1.ConditionFalse,
+		Reason: "Reconciled", Message: "Resource reconciliation completed without ownership conflicts",
+		ObservedGeneration: utsa.Generation,
+	}
+	if hasConflict {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "ResourceOwnershipConflict"
+		condition.Message = conflict.Error()
+	}
+	patch := client.MergeFromWithOptions(utsa.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if !meta.SetStatusCondition(&utsa.Status.Conditions, condition) {
+		return nil
+	}
+	return r.Status().Patch(ctx, utsa, patch)
 }
 
 func (r *UnionTeamServiceAccountsReconciler) reconcileDesiredState(ctx context.Context, desired *uniontypes.TeamServiceAccounts) error {

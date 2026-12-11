@@ -2,15 +2,19 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"testing"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
 	"github.com/navikt/union-operator/internal/adapter"
+	"github.com/navikt/union-operator/internal/serviceaccount"
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -18,6 +22,96 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+func TestReconcileReportsOwnershipConflictAndRecovery(t *testing.T) {
+	ctx := context.Background()
+	utsa := &datanavnov1.UnionTeamServiceAccounts{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "contender", Namespace: "project-domain", UID: "contender-uid",
+			Generation: 2, Finalizers: []string{unionFinalizer},
+		},
+		Spec: datanavnov1.UnionTeamServiceAccountsSpec{
+			Project: "project", Domain: "domain",
+			ServiceAccounts: []datanavnov1.UnionServiceAccount{{
+				Name:              "shared",
+				ExternalAllowlist: []datanavnov1.Host{{Host: "example.com"}},
+			}},
+		},
+	}
+	winner := utsa.DeepCopy()
+	winner.Name = "winner"
+	winner.UID = "winner-uid"
+	winnerEnv := adapter.FromV1Alpha1(winner, "gcp-project").UnionEnv
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: "shared", Namespace: winnerEnv.Namespace(), OwnerReferences: winnerEnv.OwnerReferences(),
+	}}
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{
+		corev1.AddToScheme, datanavnov1.AddToScheme, uniontypes.AddToScheme,
+		istionetworking.AddToScheme, istiosecurity.AddToScheme,
+	} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(utsa).
+		WithObjects(utsa, account).Build()
+	r := UnionTeamServiceAccountsReconciler{
+		Client: c, UnionConfig: &uniontypes.UnionDataplaneConfig{GCPProjectName: "gcp-project"},
+		Persister: noOpPersister{},
+	}
+	request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(utsa)}
+	_, err := r.Reconcile(ctx, request)
+	var conflict *serviceaccount.OwnershipConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("expected ownership conflict, got %v", err)
+	}
+	current := &datanavnov1.UnionTeamServiceAccounts{}
+	if err := c.Get(ctx, request.NamespacedName, current); err != nil {
+		t.Fatal(err)
+	}
+	condition := meta.FindStatusCondition(current.Status.Conditions, "Degraded")
+	if condition == nil || condition.Status != metav1.ConditionTrue ||
+		condition.Reason != "ResourceOwnershipConflict" || condition.ObservedGeneration != utsa.Generation ||
+		!strings.Contains(condition.Message, winner.Name) {
+		t.Fatalf("missing ownership conflict details: %+v", condition)
+	}
+	for _, list := range []client.ObjectList{
+		&uniontypes.IAMServiceAccountList{}, &uniontypes.IAMPolicyMemberList{},
+		&istiosecurity.AuthorizationPolicyList{}, &istionetworking.GatewayList{},
+		&istionetworking.ServiceEntryList{}, &istionetworking.DestinationRuleList{}, &istionetworking.VirtualServiceList{},
+	} {
+		if err := c.List(ctx, list); err != nil {
+			t.Fatal(err)
+		}
+		items, err := meta.ExtractList(list)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(items) != 0 {
+			t.Fatalf("created resources despite reservation conflict: %T", list)
+		}
+	}
+
+	if err := c.Delete(ctx, account); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(ctx, request); err != nil {
+		t.Fatalf("failed to recover after reservation became available: %v", err)
+	}
+	if err := c.Get(ctx, request.NamespacedName, current); err != nil {
+		t.Fatal(err)
+	}
+	condition = meta.FindStatusCondition(current.Status.Conditions, "Degraded")
+	if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != "Reconciled" {
+		t.Fatalf("ownership conflict was not cleared: %+v", condition)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(account), account); err != nil {
+		t.Fatal(err)
+	}
+	if !adapter.FromV1Alpha1(current, "gcp-project").Owns(account) {
+		t.Fatal("account was not reserved by the recovered UTSA")
+	}
+}
 func TestReconcileCleansPoliciesBeforeRemovingAccounts(t *testing.T) {
 	for _, deleting := range []bool{false, true} {
 		name := "removed-account"

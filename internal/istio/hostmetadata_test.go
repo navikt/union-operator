@@ -175,7 +175,10 @@ func TestLongInternalParentHostCleanup(t *testing.T) {
 	ctx := context.Background()
 	sa := testServiceAccount()
 	sa.InternalAllowlist = []allowlist.Host{{Host: longTestHost}, {Host: "api.example.com"}}
-	r := Reconciler{Client: hostTestClient(t), OnpremHosts: uniontypes.OnpremHostMap{
+	account := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+		Name: sa.Name, Namespace: sa.Namespace(), OwnerReferences: sa.OwnerReferences(),
+	}}
+	r := Reconciler{Client: hostTestClient(t, account), OnpremHosts: uniontypes.OnpremHostMap{
 		longTestHost:      {Protocol: tcpProtocol, VIP: []string{"192.0.2.10"}},
 		"api.example.com": {Protocol: httpsProtocol},
 	}}
