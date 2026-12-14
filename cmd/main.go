@@ -44,6 +44,7 @@ import (
 	"github.com/navikt/union-operator/internal/controller"
 	"github.com/navikt/union-operator/internal/persist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
+	webhookv1alpha2 "github.com/navikt/union-operator/internal/webhook/v1alpha2"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -75,6 +76,7 @@ func main() {
 	var metricsAddr string
 	var metricsCertPath, metricsCertName, metricsCertKey string
 	var webhookCertPath, webhookCertName, webhookCertKey string
+	var enableConversionWebhook bool
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -91,6 +93,7 @@ func main() {
 	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
 	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
 	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
+	flag.BoolVar(&enableConversionWebhook, "enable-conversion-webhook", false, "Serve the UnionTeamServiceAccounts conversion webhook.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -104,6 +107,10 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	if enableConversionWebhook && webhookCertPath == "" {
+		setupLog.Error(nil, "Conversion webhook requires --webhook-cert-path")
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -225,6 +232,17 @@ func main() {
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder
+
+	if enableConversionWebhook {
+		if err := webhookv1alpha2.SetupUnionTeamServiceAccountsWebhookWithManager(mgr); err != nil {
+			setupLog.Error(err, "Failed to register UnionTeamServiceAccounts webhooks")
+			os.Exit(1)
+		}
+		if err := mgr.AddReadyzCheck("conversion-webhook", mgr.GetWebhookServer().StartedChecker()); err != nil {
+			setupLog.Error(err, "Failed to set up conversion webhook ready check")
+			os.Exit(1)
+		}
+	}
 
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "Failed to set up health check")

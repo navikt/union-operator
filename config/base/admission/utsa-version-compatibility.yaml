@@ -1,0 +1,31 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: utsa-v1alpha1-compatibility
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: ["data.nav.no"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["unionteamserviceaccounts"]
+  validations:
+    - expression: >-
+        oldObject == null || !has(oldObject.metadata) || !has(oldObject.metadata.annotations) ||
+        !('data.nav.no/requires-v1alpha2' in oldObject.metadata.annotations)
+      message: This UTSA contains rules that v1alpha1 cannot represent. Apply it using apiVersion data.nav.no/v1alpha2.
+    - expression: >-
+        !has(object.metadata) || !has(object.metadata.annotations) ||
+        !('data.nav.no/requires-v1alpha2' in object.metadata.annotations ||
+          'data.nav.no/v1alpha1-routing' in object.metadata.annotations)
+      message: UTSA compatibility annotations are managed by the API. Remove them from the v1alpha1 manifest.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: utsa-v1alpha1-compatibility
+spec:
+  policyName: utsa-v1alpha1-compatibility
+  validationActions: [Deny]

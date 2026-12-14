@@ -1,0 +1,55 @@
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: mutating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /mutate-data-nav-no-v1alpha2-unionteamserviceaccounts
+  failurePolicy: Fail
+  matchPolicy: Exact
+  name: mutate-utsa-v1alpha2.data.nav.no
+  reinvocationPolicy: IfNeeded
+  rules:
+  - apiGroups:
+    - data.nav.no
+    apiVersions:
+    - v1alpha2
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - unionteamserviceaccounts
+  sideEffects: None
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: validating-webhook-configuration
+webhooks:
+- admissionReviewVersions:
+  - v1
+  clientConfig:
+    service:
+      name: webhook-service
+      namespace: system
+      path: /validate-data-nav-no-v1alpha2-unionteamserviceaccounts
+  failurePolicy: Fail
+  matchPolicy: Exact
+  name: validate-utsa-v1alpha2.data.nav.no
+  rules:
+  - apiGroups:
+    - data.nav.no
+    apiVersions:
+    - v1alpha2
+    operations:
+    - CREATE
+    - UPDATE
+    resources:
+    - unionteamserviceaccounts
+  sideEffects: None
