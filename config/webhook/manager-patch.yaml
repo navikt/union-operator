@@ -1,0 +1,26 @@
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --enable-conversion-webhook
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --webhook-cert-path=/etc/union-operator/webhook-certs
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --webhook-port=10250
+- op: add
+  path: /spec/template/spec/containers/0/ports/-
+  value:
+    name: webhook-server
+    containerPort: 10250
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    name: webhook-certs
+    mountPath: /etc/union-operator/webhook-certs
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: webhook-certs
+    secret:
+      secretName: union-operator-webhook-serving-cert
