@@ -134,6 +134,33 @@ func TestFromV1Alpha2RejectsUnsupportedDestinations(t *testing.T) {
 	}
 }
 
+func TestFromV1Alpha2RejectsUnsupportedRoutes(t *testing.T) {
+	managed := uniontypes.OnpremHostMap{"internal.example.com": {Protocol: "TCP"}}
+	for _, tt := range []struct {
+		name string
+		host datanavnov1alpha2.Host
+		want string
+	}{
+		{"IP without ports", datanavnov1alpha2.Host{IP: "192.0.2.1", Protocol: "tcp"}, "at least one explicit port"},
+		{"duplicate IP ports", datanavnov1alpha2.Host{IP: "192.0.2.1", Protocol: "tcp", Ports: []int32{3307, 3307}}, "unique ports"},
+		{"IP and hostname", datanavnov1alpha2.Host{IP: "192.0.2.1", Host: "external.example.com", Protocol: "tcp", Ports: []int32{3307}}, "without a hostname"},
+		{"HTTP to IP", datanavnov1alpha2.Host{IP: "192.0.2.1", Protocol: "http"}, "require TCP"},
+		{"link-local IP", datanavnov1alpha2.Host{IP: "169.254.1.2", Protocol: "tcp", Ports: []int32{3307}}, "unicast IP"},
+		{"TCP with paths", datanavnov1alpha2.Host{Host: "external.example.com", Protocol: "tcp", Ports: []int32{443}, Paths: []string{"/api"}}, "without paths"},
+		{"managed host with explicit ports", datanavnov1alpha2.Host{Host: "internal.example.com", Protocol: "tcp", Ports: []int32{443}}, "unmanaged hostname"},
+		{"unmanaged TCP without ports", datanavnov1alpha2.Host{Host: "external.example.com", Protocol: "tcp"}, "explicit TCP ports"},
+		{"HTTP on a TCP route", datanavnov1alpha2.Host{Host: "internal.example.com", Protocol: "http"}, "does not match"},
+		{"path on a TCP route", datanavnov1alpha2.Host{Host: "internal.example.com", Paths: []string{"/api/*"}}, "do not support paths"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := FromV1Alpha2(flatUTSA(tt.host), "", managed)
+			if result != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("expected no desired state and %q error, got result=%#v, error=%v", tt.want, result, err)
+			}
+		})
+	}
+}
+
 func TestFromV1Alpha2AcceptsInternalHostmapProtocols(t *testing.T) {
 	for _, protocol := range []string{"HTTPS", "https", "HTTP", "TCP", ""} {
 		t.Run(protocol, func(t *testing.T) {

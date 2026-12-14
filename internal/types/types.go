@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"os"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
@@ -59,9 +60,20 @@ type UTSAOwnerReference struct {
 
 type ServiceAccount struct {
 	allowlist.ServiceAccount
-	// CloudSQL is populated only by the v1alpha1 adapter.
-	CloudSQL []datanavnov1.CloudSQLInstance
+	CloudSQL        []datanavnov1.CloudSQLInstance
+	TLSDestinations []TLSDestination
+	TCPDestinations []TCPDestination
 	*UnionEnv
+}
+
+type TLSDestination struct {
+	Host  string
+	Ports []int32
+}
+
+type TCPDestination struct {
+	IP    netip.Addr
+	Ports []int32
 }
 
 type TeamServiceAccounts struct {

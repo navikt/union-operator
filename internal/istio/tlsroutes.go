@@ -1,0 +1,269 @@
+package istio
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"maps"
+	"net/netip"
+	"slices"
+	"strings"
+
+	uniontypes "github.com/navikt/union-operator/internal/types"
+	networking "istio.io/api/networking/v1beta1"
+	security "istio.io/api/security/v1beta1"
+	istiotype "istio.io/api/type/v1beta1"
+	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
+	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const externalTLSGatewayName = externalGatewayName + "-tls"
+const externalRouteSuffix = ".union-egress.invalid"
+
+type tlsRouteKey struct {
+	host string
+	port int32
+}
+
+func (key tlsRouteKey) name() string {
+	hash := sha256.Sum256(fmt.Appendf(nil, "%s:%d", key.host, key.port))
+	return fmt.Sprintf("tls-%x", hash[:16])
+}
+
+// BuildExternalTLSResources builds hostname TLS and IP TCP routes over mTLS to
+// the external gateway. It does not modify the gateway Service or apply resources.
+func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayService *corev1.Service) ([]client.Object, error) {
+	portsByHost := make(map[string]map[int32]struct{})
+	otherHosts := make(map[string]bool)
+	ipByHost := make(map[string]netip.Addr)
+	legacyIPs := make(map[netip.Addr]bool)
+	for _, sa := range accounts {
+		for _, host := range sa.ExternalAllowlist {
+			otherHosts[host.Host] = true
+		}
+		for _, host := range sa.InternalAllowlist {
+			otherHosts[host.Host] = true
+		}
+		for _, instance := range sa.CloudSQL {
+			if ip, err := netip.ParseAddr(instance.IP); err == nil {
+				legacyIPs[ip.Unmap()] = true
+			}
+		}
+	}
+	var policies []client.Object
+	for _, sa := range accounts {
+		seen := make(map[tlsRouteKey]bool)
+		add := func(host, destination string, ports []int32) error {
+			for _, port := range ports {
+				key := tlsRouteKey{host: host, port: port}
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				target, err := externalTLSTargetPort(gatewayService, port)
+				if err != nil {
+					return fmt.Errorf("destination %q: %w", destination, err)
+				}
+				if portsByHost[host] == nil {
+					portsByHost[host] = make(map[int32]struct{})
+				}
+				portsByHost[host][port] = struct{}{}
+				policies = append(policies, newExternalTLSPolicy(sa, key, target))
+			}
+			return nil
+		}
+		for _, dest := range sa.TLSDestinations {
+			if strings.HasSuffix(dest.Host, externalRouteSuffix) {
+				return nil, fmt.Errorf("TLS destination %q uses the reserved gateway routing suffix", dest.Host)
+			}
+			if otherHosts[dest.Host] {
+				return nil, fmt.Errorf("TLS destination %q is also configured on a non-TLS route", dest.Host)
+			}
+			if err := add(dest.Host, dest.Host, dest.Ports); err != nil {
+				return nil, err
+			}
+		}
+		for _, dest := range sa.TCPDestinations {
+			ip := dest.IP.Unmap()
+			if ip.Zone() != "" || !ip.IsGlobalUnicast() || len(dest.Ports) == 0 {
+				return nil, fmt.Errorf("TCP destination requires a unicast IP address without a zone and at least one port")
+			}
+			// The legacy ServiceEntry already claims this address in the mesh.
+			if legacyIPs[ip] {
+				return nil, fmt.Errorf("TCP destination %q is also configured on the legacy Cloud SQL gateway", ip)
+			}
+			hash := sha256.Sum256(ip.AsSlice())
+			host := fmt.Sprintf("ip-%x%s", hash[:16], externalRouteSuffix)
+			if otherHosts[host] {
+				return nil, fmt.Errorf("TCP destination %q conflicts with reserved hostname %q", ip, host)
+			}
+			ipByHost[host] = ip
+			if err := add(host, ip.String(), dest.Ports); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if len(portsByHost) == 0 {
+		return nil, nil
+	}
+
+	gateway := &istionetworking.Gateway{
+		ObjectMeta: externalTLSMetadata(externalTLSGatewayName),
+		Spec:       networking.Gateway{Selector: externalTLSGatewaySelector()},
+	}
+	toGateway := &istionetworking.DestinationRule{
+		ObjectMeta: externalTLSMetadata(externalTLSGatewayName),
+		Spec:       networking.DestinationRule{Host: externalGatewayHost},
+	}
+	bundle := []client.Object{gateway, toGateway}
+	for _, host := range slices.Sorted(maps.Keys(portsByHost)) {
+		meta := externalTLSMetadata((tlsRouteKey{host: host}).name())
+		meta.Labels["host"] = hostLabelValue(host)
+		meta.Annotations = hostAnnotations(host, "")
+		entry := &istionetworking.ServiceEntry{
+			ObjectMeta: *meta.DeepCopy(),
+			Spec: networking.ServiceEntry{
+				Hosts: []string{host}, Location: networking.ServiceEntry_MESH_EXTERNAL,
+				Resolution: networking.ServiceEntry_DNS,
+			},
+		}
+		ip := ipByHost[host]
+		var subnet string
+		if ip.IsValid() {
+			subnet = netip.PrefixFrom(ip, ip.BitLen()).String()
+			entry.Spec.Addresses = []string{subnet}
+			entry.Spec.Endpoints = []*networking.WorkloadEntry{{Address: ip.String()}}
+			entry.Spec.Resolution = networking.ServiceEntry_STATIC
+		}
+		virtual := &istionetworking.VirtualService{
+			ObjectMeta: *meta.DeepCopy(),
+			Spec:       networking.VirtualService{Hosts: []string{host}, Gateways: []string{meshGatewayName, externalTLSGatewayName}},
+		}
+		fromGateway := &istionetworking.DestinationRule{
+			ObjectMeta: meta,
+			Spec: networking.DestinationRule{
+				Host: host, ExportTo: []string{"."},
+				TrafficPolicy: &networking.TrafficPolicy{Tls: &networking.ClientTLSSettings{Mode: networking.ClientTLSSettings_DISABLE}},
+			},
+		}
+		for _, port := range slices.Sorted(maps.Keys(portsByHost[host])) {
+			key := tlsRouteKey{host: host, port: port}
+			addExternalTLSRoute(key, subnet, gateway, toGateway, entry, virtual)
+		}
+		bundle = append(bundle, entry, virtual, fromGateway)
+	}
+	return append(policies, bundle...), nil
+}
+
+func externalTLSTargetPort(service *corev1.Service, port int32) (int32, error) {
+	if port < 1 || port > 65535 || port == httpPort {
+		return 0, fmt.Errorf("port %d is not available for external TLS routing", port)
+	}
+	if service == nil || service.Name != externalGatewayName || service.Namespace != EgressNamespace ||
+		service.Spec.Selector["app"] != externalGatewayName || service.Spec.Selector["istio"] != istioGatewaySelector {
+		return 0, fmt.Errorf("external gateway Service with the expected workload selector is required")
+	}
+	for _, listener := range service.Spec.Ports {
+		if listener.Port != port {
+			continue
+		}
+		target := listener.TargetPort.IntVal
+		if listener.Protocol != corev1.ProtocolTCP || !strings.HasPrefix(listener.Name, "tls-") ||
+			listener.TargetPort.Type != intstr.Int || target < 1 || target > 65535 {
+			break
+		}
+		for _, other := range service.Spec.Ports {
+			otherTarget := other.TargetPort.IntVal
+			if otherTarget == 0 {
+				otherTarget = other.Port
+			}
+			if other.Port != port && (other.TargetPort.Type == intstr.String || otherTarget == target) {
+				return 0, fmt.Errorf("TLS port %d must use a dedicated, numeric targetPort", port)
+			}
+		}
+		return target, nil
+	}
+	return 0, fmt.Errorf("external gateway Service has no TLS listener for port %d with a numeric targetPort", port)
+}
+
+func externalTLSMetadata(name string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{Name: name, Namespace: EgressNamespace, Labels: map[string]string{managedByLabel: managedByValue}}
+}
+
+func externalTLSGatewaySelector() map[string]string {
+	return map[string]string{"app": externalGatewayName, "istio": istioGatewaySelector}
+}
+
+// The outer mTLS SNI identifies this host and port without matching legacy host policies.
+func (key tlsRouteKey) gatewaySNI() string { return key.name() + externalRouteSuffix }
+
+func addExternalTLSRoute(key tlsRouteKey, subnet string, gateway *istionetworking.Gateway, toGateway *istionetworking.DestinationRule,
+	entry *istionetworking.ServiceEntry, virtual *istionetworking.VirtualService,
+) {
+	name, sni, port := key.name(), key.gatewaySNI(), uint32(key.port)
+	gateway.Spec.Servers = append(gateway.Spec.Servers, &networking.Server{
+		Name:  name,
+		Port:  &networking.Port{Number: port, Name: name, Protocol: tlsProtocol},
+		Hosts: []string{sni},
+		Tls:   &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_ISTIO_MUTUAL},
+	})
+	toGateway.Spec.Subsets = append(toGateway.Spec.Subsets, &networking.Subset{
+		Name: name,
+		TrafficPolicy: portLevelTrafficPolicy(&networking.TrafficPolicy_PortTrafficPolicy{
+			Port: &networking.PortSelector{Number: port},
+			Tls:  &networking.ClientTLSSettings{Mode: networking.ClientTLSSettings_ISTIO_MUTUAL, Sni: sni},
+		}),
+	})
+	virtual.Spec.Hosts = append(virtual.Spec.Hosts, sni)
+	protocol := tlsProtocol
+	to := []*networking.RouteDestination{tlsDestination(externalGatewayHost, name, port)}
+	if subnet == "" {
+		virtual.Spec.Tls = append(virtual.Spec.Tls, &networking.TLSRoute{
+			Match: []*networking.TLSMatchAttributes{{Gateways: []string{meshGatewayName}, Port: port, SniHosts: []string{key.host}}},
+			Route: to,
+		})
+	} else {
+		protocol = tcpProtocol
+		virtual.Spec.Tcp = append(virtual.Spec.Tcp, &networking.TCPRoute{
+			Match: []*networking.L4MatchAttributes{{Gateways: []string{meshGatewayName}, Port: port, DestinationSubnets: []string{subnet}}},
+			Route: to,
+		})
+	}
+	entry.Spec.Ports = append(entry.Spec.Ports, &networking.ServicePort{Number: port, Name: fmt.Sprintf("%s-%d", strings.ToLower(protocol), port), Protocol: protocol})
+	virtual.Spec.Tcp = append(virtual.Spec.Tcp, &networking.TCPRoute{
+		Match: []*networking.L4MatchAttributes{{Gateways: []string{externalTLSGatewayName}, Port: port}},
+		Route: []*networking.RouteDestination{tlsDestination(key.host, "", port)},
+	})
+}
+
+func tlsDestination(host, subset string, port uint32) *networking.RouteDestination {
+	return &networking.RouteDestination{Destination: &networking.Destination{
+		Host: host, Subset: subset, Port: &networking.PortSelector{Number: port},
+	}}
+}
+
+func newExternalTLSPolicy(sa uniontypes.ServiceAccount, key tlsRouteKey, targetPort int32) *istiosecurity.AuthorizationPolicy {
+	principal := fmt.Sprintf("cluster.local/ns/%s/sa/%s", sa.Namespace(), sa.Name)
+	hash := sha256.Sum256(fmt.Appendf(nil, "%s/%s", principal, key.name()))
+	meta := externalTLSMetadata(fmt.Sprintf("tls-%x", hash[:16]))
+	meta.Labels["project"] = sa.Project
+	meta.Labels["domain"] = sa.Domain
+	meta.Labels["service-account"] = sa.Name
+	meta.Labels["host"] = hostLabelValue(key.host)
+	meta.Labels["host-type"] = "external-tls"
+	return &istiosecurity.AuthorizationPolicy{
+		ObjectMeta: meta,
+		Spec: security.AuthorizationPolicy{
+			Selector: &istiotype.WorkloadSelector{MatchLabels: externalTLSGatewaySelector()},
+			Action:   security.AuthorizationPolicy_ALLOW,
+			Rules: []*security.Rule{{
+				From: []*security.Rule_From{{Source: &security.Source{Principals: []string{principal}}}},
+				To:   []*security.Rule_To{{Operation: &security.Operation{Ports: []string{fmt.Sprint(targetPort)}}}},
+				When: []*security.Condition{{Key: "connection.sni", Values: []string{key.gatewaySNI()}}},
+			}},
+		},
+	}
+}

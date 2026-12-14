@@ -74,6 +74,7 @@ func TestFlatAllowlistSchema(t *testing.T) {
 		{name: "TCP hostname", entry: map[string]any{"host": "snowflake.example.com", "protocol": "tcp", "ports": []any{int64(443)}}, valid: true},
 		{name: "TCP IP", entry: map[string]any{"ip": "192.0.2.1", "protocol": "tcp", "ports": []any{int64(5432), int64(5433)}}, valid: true},
 		{name: "TCP IPv6", entry: map[string]any{"ip": "2001:db8::1", "protocol": "tcp", "ports": []any{int64(5432)}}, valid: true},
+		{name: "TCP IP on port 3307", entry: map[string]any{"ip": "192.0.2.1", "protocol": "tcp", "ports": []any{int64(3307)}}, valid: true},
 		{name: "host and IP", entry: map[string]any{"host": "api.example.com", "ip": "192.0.2.1", "protocol": "tcp", "ports": []any{int64(443)}}},
 		{name: "missing destination", entry: map[string]any{}},
 		{name: "IP in hostname field", host: "192.0.2.1"},
