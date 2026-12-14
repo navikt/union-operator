@@ -3,10 +3,12 @@ package v1alpha2
 import (
 	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	alpha1 "github.com/navikt/union-operator/api/v1alpha1"
 	alpha2 "github.com/navikt/union-operator/api/v1alpha2"
+	uniontypes "github.com/navikt/union-operator/internal/types"
 	admissionv1 "k8s.io/api/admission/v1"
 	registration "k8s.io/api/admissionregistration/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -90,6 +92,32 @@ func TestCompatibilityAdmissionProtectsStoredRoutingHints(t *testing.T) {
 			t.Fatalf("re-added rule inherited removed legacy hints: %v", readded.Annotations)
 		}
 	})
+}
+
+func TestAdmissionRejectsNativeHostMapMismatchButAllowsFinalizerUpdates(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := alpha2.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	handler := &compatibilityAdmission{
+		decoder: admission.NewDecoder(scheme),
+		hosts:   uniontypes.OnpremHostMap{"managed.example.com": {Protocol: "TCP"}},
+	}
+	next := &alpha2.UnionTeamServiceAccounts{Spec: alpha2.UnionTeamServiceAccountsSpec{
+		ServiceAccounts: []alpha2.UnionServiceAccount{{Name: "worker", Allowlist: []alpha2.Host{
+			{Host: "managed.example.com", Protocol: "http"},
+		}}},
+	}}
+	defaultCompatibility(t, handler, nil, next)
+	if _, err := handler.ValidateCreate(t.Context(), next); err == nil || !strings.Contains(err.Error(), "managed TCP route") {
+		t.Fatalf("expected a host map validation error, got %v", err)
+	}
+	old := next.DeepCopy()
+	old.Finalizers = []string{"data.nav.no/finalizer"}
+	defaultCompatibility(t, handler, old, next)
+	if _, err := handler.ValidateUpdate(t.Context(), old, next); err != nil {
+		t.Fatalf("metadata-only update must remain possible: %v", err)
+	}
 }
 
 func defaultCompatibility(t *testing.T, handler *compatibilityAdmission, old, next *alpha2.UnionTeamServiceAccounts) {

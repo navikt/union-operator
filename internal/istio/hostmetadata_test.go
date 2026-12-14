@@ -27,6 +27,74 @@ import (
 
 const longTestHost = "tenant-with-a-deliberately-long-identifier.environment.api.example.com"
 
+func TestExternalTLSSharedRouteOnlyGrantsCurrentOwners(t *testing.T) {
+	ctx := t.Context()
+	first := testServiceAccount()
+	first.TLSDestinations = []uniontypes.TLSDestination{{Host: "tls.example.com", Ports: []int32{443}}}
+	second := first
+	second.Name = "second"
+	env := *first.UnionEnv
+	owner := *env.UTSAOwnerReference
+	owner.UID = "second-uid"
+	env.UTSAOwnerReference = &owner
+	second.UnionEnv = &env
+	contender := second
+	contender.UnionEnv = first.UnionEnv
+	contender.TLSDestinations = []uniontypes.TLSDestination{{Host: "not-owned.example.com", Ports: []int32{443}}}
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: externalGatewayName, Namespace: EgressNamespace}, Spec: corev1.ServiceSpec{
+		Selector: externalTLSGatewaySelector(),
+		Ports:    []corev1.ServicePort{{Name: "tls-443", Port: 443, TargetPort: intstr.FromInt32(10443), Protocol: corev1.ProtocolTCP}},
+	}}
+	account := func(sa uniontypes.ServiceAccount) *corev1.ServiceAccount {
+		return &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{
+			Name: sa.Name, Namespace: sa.Namespace(), OwnerReferences: sa.OwnerReferences(),
+		}}
+	}
+	c := hostTestClient(t, service, account(first), account(second))
+	r := Reconciler{Client: c}
+	for _, step := range []struct {
+		accounts []uniontypes.ServiceAccount
+		grants   []string
+	}{
+		{[]uniontypes.ServiceAccount{first, second, contender}, []string{first.Name, second.Name}},
+		{[]uniontypes.ServiceAccount{second, contender}, []string{second.Name}},
+		{[]uniontypes.ServiceAccount{contender}, nil},
+	} {
+		if err := r.ReconcileExternalTLS(ctx, c, step.accounts, first.OwnerUID()); err != nil {
+			t.Fatal(err)
+		}
+		var policies istiosecurity.AuthorizationPolicyList
+		if err := c.List(ctx, &policies); err != nil {
+			t.Fatal(err)
+		}
+		var granted []string
+		for _, policy := range policies.Items {
+			if policy.Name == externalTLSGuardName {
+				if len(policy.Spec.Rules) != 0 {
+					t.Fatal("guard policy must not grant access")
+				}
+				continue
+			}
+			if policy.Labels["host"] != "tls.example.com" {
+				t.Fatalf("granted access for an unowned route: %s", policy.Labels["host"])
+			}
+			granted = append(granted, policy.Labels["service-account"])
+		}
+		slices.Sort(granted)
+		slices.Sort(step.grants)
+		if !slices.Equal(granted, step.grants) {
+			t.Fatalf("wrong service account grants: got %v, want %v", granted, step.grants)
+		}
+		var routes istionetworking.VirtualServiceList
+		if err := c.List(ctx, &routes); err != nil {
+			t.Fatal(err)
+		}
+		if (len(step.grants) == 0 && len(routes.Items) != 0) || (len(step.grants) > 0 && len(routes.Items) != 1) {
+			t.Fatalf("unexpected shared route count %d for %v", len(routes.Items), step.grants)
+		}
+	}
+}
+
 func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 	const hostname = "tls.example.com"
 	desired, err := adapter.FromV1Alpha2(&alpha2.UnionTeamServiceAccounts{

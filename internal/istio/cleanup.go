@@ -309,6 +309,9 @@ func (r *Reconciler) removeByHostLabel(ctx context.Context, host string, list cl
 	var errs []error
 	for _, item := range items {
 		if obj, ok := item.(client.Object); ok {
+			if obj.GetLabels()[externalTLSLabel] == "true" {
+				continue
+			}
 			if err := r.Delete(ctx, obj); err != nil {
 				errs = append(errs, err)
 			}

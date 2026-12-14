@@ -78,6 +78,7 @@ func main() {
 	var webhookCertPath, webhookCertName, webhookCertKey string
 	var webhookPort int
 	var enableConversionWebhook bool
+	var reconcileV1Alpha2 bool
 	var enableLeaderElection bool
 	var probeAddr string
 	var secureMetrics bool
@@ -96,6 +97,7 @@ func main() {
 	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
 	flag.IntVar(&webhookPort, "webhook-port", webhook.DefaultPort, "The port the webhook server listens on.")
 	flag.BoolVar(&enableConversionWebhook, "enable-conversion-webhook", false, "Serve the UnionTeamServiceAccounts conversion webhook.")
+	flag.BoolVar(&reconcileV1Alpha2, "reconcile-v1alpha2", false, "Watch the v1alpha2 API instead of v1alpha1.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
@@ -111,6 +113,10 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	if enableConversionWebhook && webhookCertPath == "" {
 		setupLog.Error(nil, "Conversion webhook requires --webhook-cert-path")
+		os.Exit(1)
+	}
+	if reconcileV1Alpha2 && !enableConversionWebhook {
+		setupLog.Error(nil, "The v1alpha2 reconciler requires conversion and admission webhooks")
 		os.Exit(1)
 	}
 
@@ -227,6 +233,8 @@ func main() {
 
 	if err := (&controller.UnionTeamServiceAccountsReconciler{
 		Client:      mgr.GetClient(),
+		APIReader:   mgr.GetAPIReader(),
+		UseV1Alpha2: reconcileV1Alpha2,
 		OnpremHosts: onpremHosts,
 		UnionConfig: unionConfig,
 		Persister:   persister,
@@ -237,7 +245,7 @@ func main() {
 	// +kubebuilder:scaffold:builder
 
 	if enableConversionWebhook {
-		if err := webhookv1alpha2.SetupUnionTeamServiceAccountsWebhookWithManager(mgr); err != nil {
+		if err := webhookv1alpha2.SetupUnionTeamServiceAccountsWebhookWithManager(mgr, onpremHosts); err != nil {
 			setupLog.Error(err, "Failed to register UnionTeamServiceAccounts webhooks")
 			os.Exit(1)
 		}

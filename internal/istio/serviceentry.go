@@ -21,7 +21,12 @@ func (r *Reconciler) serviceEntryExists(ctx context.Context, hostLabel string) (
 		return false, err
 	}
 
-	return len(seList.Items) > 0, nil
+	for _, entry := range seList.Items {
+		if entry.Labels[externalTLSLabel] != "true" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *Reconciler) createServiceEntry(ctx context.Context, se *istionetworking.ServiceEntry) error {

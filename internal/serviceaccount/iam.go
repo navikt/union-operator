@@ -124,7 +124,20 @@ func (r *Reconciler) createIAMPolicyMember(
 		}
 		return nil
 	}
-	return checkOwnership(existing, unionEnv, "IAMPolicyMember")
+	if err := checkOwnership(existing, unionEnv, "IAMPolicyMember"); err != nil {
+		return err
+	}
+	owner := metav1.GetControllerOf(existing)
+	if owner.APIVersion == unionEnv.UTSAOwnerReference.APIVersion {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(existing.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	for i := range existing.OwnerReferences {
+		if existing.OwnerReferences[i].UID == owner.UID {
+			existing.OwnerReferences[i].APIVersion = unionEnv.UTSAOwnerReference.APIVersion
+		}
+	}
+	return r.Patch(ctx, existing, patch)
 }
 
 func (r *Reconciler) reconcileServiceAccountForDomain(ctx context.Context, sa uniontypes.ServiceAccount) error {

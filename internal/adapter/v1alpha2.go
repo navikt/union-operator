@@ -1,11 +1,13 @@
 package adapter
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
 
+	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
 	datanavnov1alpha2 "github.com/navikt/union-operator/api/v1alpha2"
 	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
@@ -13,20 +15,47 @@ import (
 )
 
 func FromV1Alpha2(utsa *datanavnov1alpha2.UnionTeamServiceAccounts, gcpProject string, hostmap uniontypes.OnpremHostMap) (*uniontypes.TeamServiceAccounts, error) {
+	result, err := V1Alpha2Routes(utsa, gcpProject, hostmap)
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// V1Alpha2Routes preserves recognized routes when an unrelated rule is invalid.
+// It's used for TLS revocation and must not drive legacy cleanup on error.
+func V1Alpha2Routes(utsa *datanavnov1alpha2.UnionTeamServiceAccounts, gcpProject string, hostmap uniontypes.OnpremHostMap) (*uniontypes.TeamServiceAccounts, error) {
+	legacy, native, err := datanavnov1.SplitAllowlist(utsa)
+	if err != nil {
+		return nil, err
+	}
+	result := V1Alpha2Identity(utsa, gcpProject)
+	var errs []error
+	for i := range result.ServiceAccounts {
+		account := &result.ServiceAccounts[i]
+		account.InternalAllowlist = hostsFromV1Alpha1(legacy[i].InternalAllowlist)
+		account.ExternalAllowlist = hostsFromV1Alpha1(legacy[i].ExternalAllowlist)
+		account.CloudSQL = slices.Clone(legacy[i].CloudSQL)
+		for _, host := range native[i] {
+			if err := addV1Alpha2Destination(account, host, hostmap); err != nil {
+				errs = append(errs, fmt.Errorf("service account %q: %w", account.Name, err))
+			}
+		}
+	}
+	return result, errors.Join(errs...)
+}
+
+// V1Alpha2Identity supplies the ownership needed for deletion even if routing
+// configuration can no longer be interpreted.
+func V1Alpha2Identity(utsa *datanavnov1alpha2.UnionTeamServiceAccounts, gcpProject string) *uniontypes.TeamServiceAccounts {
 	result := newTeamServiceAccounts(utsa.ObjectMeta, utsa.Spec.Project, utsa.Spec.Domain, gcpProject, datanavnov1alpha2.GroupVersion.String())
 	if utsa.Spec.ServiceAccounts != nil {
 		result.ServiceAccounts = make([]uniontypes.ServiceAccount, 0, len(utsa.Spec.ServiceAccounts))
 	}
 	for _, sa := range utsa.Spec.ServiceAccounts {
-		account := result.ServiceAccount(allowlist.ServiceAccount{Name: sa.Name})
-		for _, host := range sa.Allowlist {
-			if err := addV1Alpha2Destination(&account, host, hostmap); err != nil {
-				return nil, fmt.Errorf("service account %q: %w", sa.Name, err)
-			}
-		}
-		result.ServiceAccounts = append(result.ServiceAccounts, account)
+		result.ServiceAccounts = append(result.ServiceAccounts, result.ServiceAccount(allowlist.ServiceAccount{Name: sa.Name}))
 	}
-	return result, nil
+	return result
 }
 
 func addV1Alpha2Destination(account *uniontypes.ServiceAccount, host datanavnov1alpha2.Host, hostmap uniontypes.OnpremHostMap) error {

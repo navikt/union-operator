@@ -22,6 +22,9 @@ import (
 
 const externalTLSGatewayName = externalGatewayName + "-tls"
 const externalRouteSuffix = ".union-egress.invalid"
+const externalTLSLabel = "data.nav.no/external-tls"
+
+const ExternalGatewayServiceName = externalGatewayName
 
 type tlsRouteKey struct {
 	host string
@@ -37,22 +40,8 @@ func (key tlsRouteKey) name() string {
 // the external gateway. It does not modify the gateway Service or apply resources.
 func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayService *corev1.Service) ([]client.Object, error) {
 	portsByHost := make(map[string]map[int32]struct{})
-	otherHosts := make(map[string]bool)
+	legacy := legacyRouteIndex(accounts)
 	ipByHost := make(map[string]netip.Addr)
-	legacyIPs := make(map[netip.Addr]bool)
-	for _, sa := range accounts {
-		for _, host := range sa.ExternalAllowlist {
-			otherHosts[host.Host] = true
-		}
-		for _, host := range sa.InternalAllowlist {
-			otherHosts[host.Host] = true
-		}
-		for _, instance := range sa.CloudSQL {
-			if ip, err := netip.ParseAddr(instance.IP); err == nil {
-				legacyIPs[ip.Unmap()] = true
-			}
-		}
-	}
 	var policies []client.Object
 	for _, sa := range accounts {
 		seen := make(map[tlsRouteKey]bool)
@@ -76,30 +65,19 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 			return nil
 		}
 		for _, dest := range sa.TLSDestinations {
-			if strings.HasSuffix(dest.Host, externalRouteSuffix) {
-				return nil, fmt.Errorf("TLS destination %q uses the reserved gateway routing suffix", dest.Host)
-			}
-			if otherHosts[dest.Host] {
-				return nil, fmt.Errorf("TLS destination %q is also configured on a non-TLS route", dest.Host)
+			if err := legacy.checkHost(dest.Host); err != nil {
+				return nil, err
 			}
 			if err := add(dest.Host, dest.Host, dest.Ports); err != nil {
 				return nil, err
 			}
 		}
 		for _, dest := range sa.TCPDestinations {
+			host, err := legacy.checkIP(dest)
+			if err != nil {
+				return nil, err
+			}
 			ip := dest.IP.Unmap()
-			if ip.Zone() != "" || !ip.IsGlobalUnicast() || len(dest.Ports) == 0 {
-				return nil, fmt.Errorf("TCP destination requires a unicast IP address without a zone and at least one port")
-			}
-			// The legacy ServiceEntry already claims this address in the mesh.
-			if legacyIPs[ip] {
-				return nil, fmt.Errorf("TCP destination %q is also configured on the legacy Cloud SQL gateway", ip)
-			}
-			hash := sha256.Sum256(ip.AsSlice())
-			host := fmt.Sprintf("ip-%x%s", hash[:16], externalRouteSuffix)
-			if otherHosts[host] {
-				return nil, fmt.Errorf("TCP destination %q conflicts with reserved hostname %q", ip, host)
-			}
 			ipByHost[host] = ip
 			if err := add(host, ip.String(), dest.Ports); err != nil {
 				return nil, err
@@ -158,6 +136,55 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 	return append(policies, bundle...), nil
 }
 
+type legacyRoutes struct {
+	hosts map[string]bool
+	ips   map[netip.Addr]bool
+}
+
+func legacyRouteIndex(accounts []uniontypes.ServiceAccount) legacyRoutes {
+	index := legacyRoutes{hosts: make(map[string]bool), ips: make(map[netip.Addr]bool)}
+	for _, sa := range accounts {
+		for _, host := range sa.ExternalAllowlist {
+			index.hosts[host.Host] = true
+		}
+		for _, host := range sa.InternalAllowlist {
+			index.hosts[host.Host] = true
+		}
+		for _, instance := range sa.CloudSQL {
+			if ip, err := netip.ParseAddr(instance.IP); err == nil {
+				index.ips[ip.Unmap()] = true
+			}
+		}
+	}
+	return index
+}
+
+func (r legacyRoutes) checkHost(host string) error {
+	if strings.HasSuffix(host, externalRouteSuffix) {
+		return fmt.Errorf("TLS destination %q uses the reserved gateway routing suffix", host)
+	}
+	if r.hosts[host] {
+		return fmt.Errorf("TLS destination %q is also configured on a non-TLS route", host)
+	}
+	return nil
+}
+
+func (r legacyRoutes) checkIP(dest uniontypes.TCPDestination) (string, error) {
+	ip := dest.IP.Unmap()
+	if ip.Zone() != "" || !ip.IsGlobalUnicast() || len(dest.Ports) == 0 {
+		return "", fmt.Errorf("TCP destination requires a unicast IP address without a zone and at least one port")
+	}
+	if r.ips[ip] {
+		return "", fmt.Errorf("TCP destination %q is also configured on the legacy Cloud SQL gateway", ip)
+	}
+	hash := sha256.Sum256(ip.AsSlice())
+	host := fmt.Sprintf("ip-%x%s", hash[:16], externalRouteSuffix)
+	if r.hosts[host] {
+		return "", fmt.Errorf("TCP destination %q conflicts with reserved hostname %q", ip, host)
+	}
+	return host, nil
+}
+
 func externalTLSTargetPort(service *corev1.Service, port int32) (int32, error) {
 	if port < 1 || port > 65535 || port == httpPort {
 		return 0, fmt.Errorf("port %d is not available for external TLS routing", port)
@@ -190,7 +217,9 @@ func externalTLSTargetPort(service *corev1.Service, port int32) (int32, error) {
 }
 
 func externalTLSMetadata(name string) metav1.ObjectMeta {
-	return metav1.ObjectMeta{Name: name, Namespace: EgressNamespace, Labels: map[string]string{managedByLabel: managedByValue}}
+	return metav1.ObjectMeta{Name: name, Namespace: EgressNamespace, Labels: map[string]string{
+		managedByLabel: managedByValue, externalTLSLabel: "true",
+	}}
 }
 
 func externalTLSGatewaySelector() map[string]string {

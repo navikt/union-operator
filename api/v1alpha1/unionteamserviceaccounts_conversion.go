@@ -82,24 +82,44 @@ func (dst *UnionTeamServiceAccounts) ConvertFrom(hub conversion.Hub) error {
 	dst.Spec = UnionTeamServiceAccountsSpec{Project: src.Spec.Project, Domain: src.Spec.Domain}
 	dst.Status = UnionTeamServiceAccountsStatus{Conditions: slices.Clone(src.Status.Conditions)}
 
+	legacy, _, err := splitAllowlist(src, false)
+	dst.Spec.ServiceAccounts = legacy
+	return err
+}
+
+// SplitAllowlist groups converted legacy routes and native rules by service
+// account, preserving the order of src.Spec.ServiceAccounts in both results.
+func SplitAllowlist(src *alpha2.UnionTeamServiceAccounts) ([]UnionServiceAccount, [][]alpha2.Host, error) {
+	return splitAllowlist(src, true)
+}
+
+func splitAllowlist(src *alpha2.UnionTeamServiceAccounts, includeNative bool) ([]UnionServiceAccount, [][]alpha2.Host, error) {
 	hints, err := readRoutingHints(src)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
+	var legacy []UnionServiceAccount
+	var native [][]alpha2.Host
 	if src.Spec.ServiceAccounts != nil {
-		dst.Spec.ServiceAccounts = make([]UnionServiceAccount, 0, len(src.Spec.ServiceAccounts))
+		legacy = make([]UnionServiceAccount, 0, len(src.Spec.ServiceAccounts))
+		if includeNative {
+			native = make([][]alpha2.Host, len(src.Spec.ServiceAccounts))
+		}
 	}
-	for _, account := range src.Spec.ServiceAccounts {
+	for i, account := range src.Spec.ServiceAccounts {
 		out := UnionServiceAccount{Name: account.Name}
 		for _, rule := range account.Allowlist {
 			route := hints.take(ruleKey(account.Name, rule))
+			if route == "" && includeNative {
+				native[i] = append(native[i], rule)
+			}
 			if err := projectRoute(&out, rule, route); err != nil {
-				return fmt.Errorf("service account %q: %w", account.Name, err)
+				return nil, nil, fmt.Errorf("service account %q: %w", account.Name, err)
 			}
 		}
-		dst.Spec.ServiceAccounts = append(dst.Spec.ServiceAccounts, out)
+		legacy = append(legacy, out)
 	}
-	return nil
+	return legacy, native, nil
 }
 
 // CompatibilityAnnotations derives reserved annotations for a v1alpha2 write.
