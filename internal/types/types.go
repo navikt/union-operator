@@ -17,6 +17,7 @@ const (
 	UTSAKind                           = "UnionTeamServiceAccounts"
 	maxServiceAccountDisplayNameLength = 100
 	akImagePullSecretName              = "ak-registry-pull-secret"
+	maxDevBucketNameLength             = 59
 )
 
 type UnionDataplaneConfig struct {
@@ -109,8 +110,8 @@ func (u *UnionEnv) UnionDataBucket() string {
 
 	bucketName := fmt.Sprintf("union-nav-metadata-%s-%s-%s", u.Project, u.Domain, hashStr)
 	if u.Environment == "dev" {
-		if len(bucketName) > 59 {
-			bucketName = bucketName[:59]
+		if len(bucketName) > maxDevBucketNameLength {
+			bucketName = bucketName[:maxDevBucketNameLength]
 		}
 		bucketName = bucketName + "-dev"
 		return bucketName
