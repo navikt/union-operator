@@ -140,7 +140,7 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 
 	desired, err := adapt()
 	if err == nil {
-		desired.UnionEnv.Environment = r.UnionConfig.Environment
+		desired.Environment = r.UnionConfig.Environment
 		err = r.reconcileDesiredState(ctx, desired)
 	}
 	if r.UseV1Alpha2 {

@@ -77,43 +77,10 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 		_, err := r.Reconcile(ctx, request)
 		return err
 	}
-	assertPolicies := func(t *testing.T, wantTargetPort string) {
-		t.Helper()
-		var list istiosecurity.AuthorizationPolicyList
-		if err := c.List(ctx, &list); err != nil {
-			t.Fatal(err)
-		}
-		var external, cloudSQL bool
-		var targetPort string
-		for _, policy := range list.Items {
-			host := policy.Labels["host"]
-			if len(policy.Spec.Rules) != 1 {
-				continue
-			}
-			rule := policy.Spec.Rules[0]
-			switch {
-			case host == "external.example.com":
-				external = policy.Labels["host-type"] == "external" && len(rule.To) == 1 &&
-					slices.Equal(rule.To[0].Operation.Paths, []string{"/api"})
-			case host == (datanavnov1.CloudSQLInstance{IP: "192.0.2.10"}).Host():
-				cloudSQL = len(rule.When) == 1 && rule.When[0].Key == "connection.sni" &&
-					slices.Equal(rule.When[0].Values, []string{host})
-			case host == "unknown-internal.example.com":
-				t.Fatal("created a policy for an unmapped legacy internal host")
-			case policy.Labels["host-type"] == "external-tls":
-				if len(rule.To) == 1 && len(rule.To[0].Operation.Ports) == 1 {
-					targetPort = rule.To[0].Operation.Ports[0]
-				}
-			}
-		}
-		if !external || !cloudSQL || targetPort != wantTargetPort {
-			t.Fatalf("unexpected policies: preserved legacy external=%v cloudSQL=%v, native TCP target port=%q, want %q", external, cloudSQL, targetPort, wantTargetPort)
-		}
-	}
 	if err := reconcile(); err != nil {
 		t.Fatal(err)
 	}
-	assertPolicies(t, "15432")
+	assertLegacyAndTCPPolicies(t, c, "15432")
 	if err := c.Get(ctx, client.ObjectKeyFromObject(iam), iam); err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +98,7 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	if err := reconcile(); err != nil {
 		t.Fatal(err)
 	}
-	assertPolicies(t, "25432")
+	assertLegacyAndTCPPolicies(t, c, "25432")
 	if err := c.Delete(ctx, gateway); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +106,7 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	if err := reconcile(); !errors.As(err, &rejected) {
 		t.Fatalf("expected a port validation error after gateway removal, got %v", err)
 	}
-	assertPolicies(t, "")
+	assertLegacyAndTCPPolicies(t, c, "")
 	if err := c.Get(ctx, request.NamespacedName, utsa); err != nil {
 		t.Fatal(err)
 	}
@@ -159,6 +126,41 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	}
 	if len(entries.Items) != 0 {
 		t.Fatalf("left unused native TCP routes: %v", entries.Items)
+	}
+}
+
+func assertLegacyAndTCPPolicies(t *testing.T, c client.Client, wantTargetPort string) {
+	t.Helper()
+	var list istiosecurity.AuthorizationPolicyList
+	if err := c.List(t.Context(), &list); err != nil {
+		t.Fatal(err)
+	}
+	var external, cloudSQL bool
+	var targetPort string
+	for _, policy := range list.Items {
+		host := policy.Labels["host"]
+		if len(policy.Spec.Rules) != 1 {
+			continue
+		}
+		rule := policy.Spec.Rules[0]
+		switch {
+		case host == "external.example.com":
+			external = policy.Labels["host-type"] == "external" && len(rule.To) == 1 &&
+				slices.Equal(rule.To[0].Operation.Paths, []string{"/api"})
+		case host == (datanavnov1.CloudSQLInstance{IP: "192.0.2.10"}).Host():
+			cloudSQL = len(rule.When) == 1 && rule.When[0].Key == "connection.sni" &&
+				slices.Equal(rule.When[0].Values, []string{host})
+		case host == "unknown-internal.example.com":
+			t.Fatal("created a policy for an unmapped legacy internal host")
+		case policy.Labels["host-type"] == "external-tls":
+			if len(rule.To) == 1 && len(rule.To[0].Operation.Ports) == 1 {
+				targetPort = rule.To[0].Operation.Ports[0]
+			}
+		}
+	}
+	if !external || !cloudSQL || targetPort != wantTargetPort {
+		t.Fatalf("unexpected policies: preserved legacy external=%v cloudSQL=%v, native TCP target port=%q, want %q",
+			external, cloudSQL, targetPort, wantTargetPort)
 	}
 }
 

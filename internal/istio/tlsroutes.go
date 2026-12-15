@@ -22,7 +22,10 @@ import (
 
 const externalTLSGatewayName = externalGatewayName + "-tls"
 const externalRouteSuffix = ".union-egress.invalid"
-const externalTLSLabel = "data.nav.no/external-tls"
+const (
+	externalTLSLabel = "data.nav.no/external-tls"
+	externalTLSValue = "true"
+)
 
 const ExternalGatewayServiceName = externalGatewayName
 
@@ -218,7 +221,7 @@ func externalTLSTargetPort(service *corev1.Service, port int32) (int32, error) {
 
 func externalTLSMetadata(name string) metav1.ObjectMeta {
 	return metav1.ObjectMeta{Name: name, Namespace: EgressNamespace, Labels: map[string]string{
-		managedByLabel: managedByValue, externalTLSLabel: "true",
+		managedByLabel: managedByValue, externalTLSLabel: externalTLSValue,
 	}}
 }
 

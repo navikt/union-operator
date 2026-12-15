@@ -11,6 +11,7 @@ import (
 )
 
 const testHostVG = "vg.no"
+const testSNICondition = "connection.sni"
 
 func TestEnsureAuthorizationPoliciesReusesExistingLabels(t *testing.T) {
 	sa := testServiceAccount()
@@ -149,7 +150,7 @@ func TestNewAuthorizationPolicyTCP(t *testing.T) {
 	if len(rule.When) != 1 {
 		t.Fatalf("expected 1 When condition, got %d", len(rule.When))
 	}
-	if rule.When[0].Key != "connection.sni" {
+	if rule.When[0].Key != testSNICondition {
 		t.Errorf("expected When[0].Key=connection.sni, got %q", rule.When[0].Key)
 	}
 	if len(rule.When[0].Values) != 1 || rule.When[0].Values[0] != host.Host {

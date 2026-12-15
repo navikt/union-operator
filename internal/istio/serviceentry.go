@@ -22,7 +22,7 @@ func (r *Reconciler) serviceEntryExists(ctx context.Context, hostLabel string) (
 	}
 
 	for _, entry := range seList.Items {
-		if entry.Labels[externalTLSLabel] != "true" {
+		if entry.Labels[externalTLSLabel] != externalTLSValue {
 			return true, nil
 		}
 	}

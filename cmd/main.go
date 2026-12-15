@@ -96,7 +96,8 @@ func main() {
 	flag.StringVar(&webhookCertName, "webhook-cert-name", "tls.crt", "The name of the webhook certificate file.")
 	flag.StringVar(&webhookCertKey, "webhook-cert-key", "tls.key", "The name of the webhook key file.")
 	flag.IntVar(&webhookPort, "webhook-port", webhook.DefaultPort, "The port the webhook server listens on.")
-	flag.BoolVar(&enableConversionWebhook, "enable-conversion-webhook", false, "Serve the UnionTeamServiceAccounts conversion webhook.")
+	flag.BoolVar(&enableConversionWebhook, "enable-conversion-webhook", false,
+		"Serve the UnionTeamServiceAccounts conversion webhook.")
 	flag.BoolVar(&reconcileV1Alpha2, "reconcile-v1alpha2", false, "Watch the v1alpha2 API instead of v1alpha1.")
 	flag.StringVar(&metricsCertPath, "metrics-cert-path", "",
 		"The directory that contains the metrics server certificate.")

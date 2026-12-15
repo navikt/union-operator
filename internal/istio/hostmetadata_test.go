@@ -149,7 +149,7 @@ func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 				t.Fatalf("policy must be scoped to the external gateway: %v", &obj.Spec)
 			}
 			rule := obj.Spec.Rules[0]
-			if rule.When[0].Key != "connection.sni" {
+			if rule.When[0].Key != testSNICondition {
 				t.Fatalf("policy must match SNI: %v", rule)
 			}
 			key := rule.When[0].Values[0] + ":" + rule.To[0].Operation.Ports[0]
@@ -160,6 +160,22 @@ func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 		len(virtual.Spec.Tls) != 2 || len(virtual.Spec.Tcp) != 2 || len(toGateway.Spec.Subsets) != 2 {
 		t.Fatalf("expected one two-port route: %v", objects)
 	}
+	assertExternalTLSRoutes(t, hostname, gateway, virtual, toGateway, policies)
+	service.Spec.Ports = service.Spec.Ports[:2]
+	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
+		t.Fatalf("unconfigured port must reject the entire resource set: %v, %v", objects, err)
+	}
+}
+
+func assertExternalTLSRoutes(
+	t *testing.T,
+	hostname string,
+	gateway *istionetworking.Gateway,
+	virtual *istionetworking.VirtualService,
+	toGateway *istionetworking.DestinationRule,
+	policies map[string][]string,
+) {
+	t.Helper()
 	for i, want := range []struct {
 		port       uint32
 		targetPort string
@@ -184,10 +200,6 @@ func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 		if !slices.Equal(got, want.principals) {
 			t.Fatalf("port %d allowed %v, want %v", want.port, got, want.principals)
 		}
-	}
-	service.Spec.Ports = service.Spec.Ports[:2]
-	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
-		t.Fatalf("unconfigured port must reject the entire resource set: %v, %v", objects, err)
 	}
 }
 
@@ -241,7 +253,7 @@ func TestV1Alpha2ProgramsExistingEgressRoutes(t *testing.T) {
 			if len(rule.To) != 1 || len(rule.To[0].Operation.Paths) != 1 || rule.To[0].Operation.Paths[0] != tt.path {
 				t.Fatalf("lost HTTP path restriction for %q: %v", tt.host, rule)
 			}
-		} else if len(rule.When) != 1 || rule.When[0].Key != "connection.sni" || len(rule.When[0].Values) != 1 || rule.When[0].Values[0] != tt.host {
+		} else if len(rule.When) != 1 || rule.When[0].Key != testSNICondition || len(rule.When[0].Values) != 1 || rule.When[0].Values[0] != tt.host {
 			t.Fatalf("lost TCP SNI restriction for %q: %v", tt.host, rule)
 		}
 	}
@@ -305,7 +317,7 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 		case *istiosecurity.AuthorizationPolicy:
 			rule := obj.Spec.Rules[0]
 			if !slices.Equal(rule.From[0].Source.Principals, []string{"cluster.local/ns/project-dev/sa/worker"}) ||
-				!slices.Equal(rule.To[0].Operation.Ports, []string{"13307"}) || rule.When[0].Key != "connection.sni" ||
+				!slices.Equal(rule.To[0].Operation.Ports, []string{"13307"}) || rule.When[0].Key != testSNICondition ||
 				obj.Spec.GetSelector().GetMatchLabels()["app"] != externalGatewayName {
 				t.Fatalf("unexpected IP route authorization: %v", &obj.Spec)
 			}
@@ -315,6 +327,22 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 	if len(entries) != len(want) || len(routes) != len(want) || len(policies) != len(want) {
 		t.Fatalf("expected separate routes and policies for both IPs: %v", objects)
 	}
+	assertExactIPRoutes(t, routes, entries, subsets, policies)
+	legacy := uniontypes.ServiceAccount{CloudSQL: []alpha1.CloudSQLInstance{{IP: "192.0.2.10"}}}
+	accounts := append(slices.Clone(desired.ServiceAccounts), legacy)
+	if objects, err := BuildExternalTLSResources(accounts, service); err == nil || objects != nil {
+		t.Fatalf("an IP already claimed by legacy Cloud SQL must not produce competing routes: %v, %v", objects, err)
+	}
+	service.Spec.Ports = nil
+	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
+		t.Fatalf("an IP route must not use an unconfigured gateway port: %v, %v", objects, err)
+	}
+}
+
+func assertExactIPRoutes(
+	t *testing.T, routes []*istionetworking.VirtualService, entries, subsets map[string]string, policies map[string]bool,
+) {
+	t.Helper()
 	for _, route := range routes {
 		if len(route.Spec.Tls) != 0 || len(route.Spec.Tcp) != 2 {
 			t.Fatalf("IP routing must use TCP on both hops: %v", &route.Spec)
@@ -327,15 +355,6 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 			to.Host != externalGatewayHost || to.Port.Number != 3307 || !policies[subsets[to.Subset]] {
 			t.Fatalf("route does not bind an exact IP and port to its mTLS grant: %v", &route.Spec)
 		}
-	}
-	legacy := uniontypes.ServiceAccount{CloudSQL: []alpha1.CloudSQLInstance{{IP: "192.0.2.10"}}}
-	accounts := append(slices.Clone(desired.ServiceAccounts), legacy)
-	if objects, err := BuildExternalTLSResources(accounts, service); err == nil || objects != nil {
-		t.Fatalf("an IP already claimed by legacy Cloud SQL must not produce competing routes: %v, %v", objects, err)
-	}
-	service.Spec.Ports = nil
-	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
-		t.Fatalf("an IP route must not use an unconfigured gateway port: %v, %v", objects, err)
 	}
 }
 

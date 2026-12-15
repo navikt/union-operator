@@ -14,6 +14,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
+const protocolTCP = "tcp"
+
 func FromV1Alpha2(utsa *datanavnov1alpha2.UnionTeamServiceAccounts, gcpProject string, hostmap uniontypes.OnpremHostMap) (*uniontypes.TeamServiceAccounts, error) {
 	result, err := V1Alpha2Routes(utsa, gcpProject, hostmap)
 	if err != nil {
@@ -64,7 +66,7 @@ func addV1Alpha2Destination(account *uniontypes.ServiceAccount, host datanavnov1
 		if err != nil || ip.Zone() != "" || !ip.Unmap().IsGlobalUnicast() {
 			return fmt.Errorf("TCP destination requires a unicast IP address without a zone")
 		}
-		if host.Host != "" || host.Protocol != "tcp" || len(host.Paths) != 0 {
+		if host.Host != "" || host.Protocol != protocolTCP || len(host.Paths) != 0 {
 			return fmt.Errorf("IP destinations require TCP without a hostname or paths")
 		}
 		ports, err := explicitTCPPorts(host.Ports)
@@ -80,8 +82,8 @@ func addV1Alpha2Destination(account *uniontypes.ServiceAccount, host datanavnov1
 
 	managed, internal := hostmap[host.Host]
 	managedTCP := internal && strings.EqualFold(managed.Protocol, "TCP")
-	if len(host.Ports) != 0 || (!internal && host.Protocol == "tcp") {
-		if internal || host.Protocol != "tcp" || len(host.Paths) != 0 || len(host.Ports) == 0 {
+	if len(host.Ports) != 0 || (!internal && host.Protocol == protocolTCP) {
+		if internal || host.Protocol != protocolTCP || len(host.Paths) != 0 || len(host.Ports) == 0 {
 			return fmt.Errorf("external TLS requires an unmanaged hostname and explicit TCP ports without paths")
 		}
 		ports, err := explicitTCPPorts(host.Ports)
@@ -97,7 +99,7 @@ func addV1Alpha2Destination(account *uniontypes.ServiceAccount, host datanavnov1
 		if managedTCP {
 			return fmt.Errorf("HTTP does not match the managed TCP route for %q", host.Host)
 		}
-	case "tcp":
+	case protocolTCP:
 		if !managedTCP {
 			return fmt.Errorf("TCP requires a managed TCP route for %q", host.Host)
 		}

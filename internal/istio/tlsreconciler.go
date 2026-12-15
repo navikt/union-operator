@@ -175,7 +175,7 @@ func (r *Reconciler) syncExternalTLS(ctx context.Context, reader client.Reader, 
 
 func (r *Reconciler) pruneExternalTLS(ctx context.Context, reader client.Reader, list client.ObjectList, wanted []client.Object, keepName string) error {
 	if err := reader.List(ctx, list, inEgressNamespace(), client.MatchingLabels{
-		managedByLabel: managedByValue, externalTLSLabel: "true",
+		managedByLabel: managedByValue, externalTLSLabel: externalTLSValue,
 	}); err != nil {
 		return err
 	}
@@ -216,7 +216,7 @@ func (r *Reconciler) ensureExternalTLSObject(ctx context.Context, reader client.
 		}
 		return err
 	}
-	if existing.GetLabels()[managedByLabel] != managedByValue || existing.GetLabels()[externalTLSLabel] != "true" {
+	if existing.GetLabels()[managedByLabel] != managedByValue || existing.GetLabels()[externalTLSLabel] != externalTLSValue {
 		return fmt.Errorf("cannot manage external TLS resource %T %s: name is already in use", desired, key)
 	}
 	currentSpec, err := externalTLSObjectSpec(existing)

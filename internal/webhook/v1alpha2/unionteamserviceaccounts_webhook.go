@@ -3,6 +3,7 @@ package v1alpha2
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	alpha1 "github.com/navikt/union-operator/api/v1alpha1"
 	alpha2 "github.com/navikt/union-operator/api/v1alpha2"
@@ -67,9 +68,7 @@ func (a *compatibilityAdmission) Default(ctx context.Context, next *alpha2.Union
 		if next.Annotations == nil {
 			next.Annotations = make(map[string]string)
 		}
-		for key, value := range expected {
-			next.Annotations[key] = value
-		}
+		maps.Copy(next.Annotations, expected)
 	}
 	return apivalidation.ValidateAnnotationsSize(next.Annotations)
 }

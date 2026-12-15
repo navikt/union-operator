@@ -22,6 +22,8 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+const requiresV1Alpha2Value = "true"
+
 func TestCompatibilityAdmissionProtectsStoredRoutingHints(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := alpha2.AddToScheme(scheme); err != nil {
@@ -41,7 +43,8 @@ func TestCompatibilityAdmissionProtectsStoredRoutingHints(t *testing.T) {
 	t.Run("create with forged legacy hints", func(t *testing.T) {
 		next := old.DeepCopy()
 		defaultCompatibility(t, handler, nil, next)
-		if _, present := next.Annotations[alpha1.RoutingAnnotation]; present || next.Annotations[alpha1.RequiresV1Alpha2Annotation] != "true" {
+		if _, present := next.Annotations[alpha1.RoutingAnnotation]; present ||
+			next.Annotations[alpha1.RequiresV1Alpha2Annotation] != requiresV1Alpha2Value {
 			t.Fatalf("create trusted client-supplied hints: %v", next.Annotations)
 		}
 		if _, err := handler.ValidateCreate(t.Context(), next); err != nil {
@@ -73,7 +76,7 @@ func TestCompatibilityAdmissionProtectsStoredRoutingHints(t *testing.T) {
 		if err := view.ConvertFrom(next); err != nil {
 			t.Fatal(err)
 		}
-		if view.Annotations[alpha1.RequiresV1Alpha2Annotation] != "true" || len(view.Spec.ServiceAccounts[0].CloudSQL) != 1 {
+		if view.Annotations[alpha1.RequiresV1Alpha2Annotation] != requiresV1Alpha2Value || len(view.Spec.ServiceAccounts[0].CloudSQL) != 1 {
 			t.Fatalf("old view must expose the marker and only the legacy rule: %#v", view)
 		}
 		delete(next.Annotations, alpha1.RequiresV1Alpha2Annotation)
@@ -88,7 +91,8 @@ func TestCompatibilityAdmissionProtectsStoredRoutingHints(t *testing.T) {
 		defaultCompatibility(t, handler, &old, next)
 		readded := old.DeepCopy()
 		defaultCompatibility(t, handler, next, readded)
-		if _, present := readded.Annotations[alpha1.RoutingAnnotation]; present || readded.Annotations[alpha1.RequiresV1Alpha2Annotation] != "true" {
+		if _, present := readded.Annotations[alpha1.RoutingAnnotation]; present ||
+			readded.Annotations[alpha1.RequiresV1Alpha2Annotation] != requiresV1Alpha2Value {
 			t.Fatalf("re-added rule inherited removed legacy hints: %v", readded.Annotations)
 		}
 	})
@@ -154,7 +158,9 @@ func TestV1Alpha1CompatibilityPolicyChecksExistingObject(t *testing.T) {
 	if errs := evaluator.CompilationErrors(); len(errs) != 0 {
 		t.Fatalf("policy expressions failed to compile: %v", errs)
 	}
-	marked := &alpha1.UnionTeamServiceAccounts{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{alpha1.RequiresV1Alpha2Annotation: "true"}}}
+	marked := &alpha1.UnionTeamServiceAccounts{ObjectMeta: metav1.ObjectMeta{
+		Annotations: map[string]string{alpha1.RequiresV1Alpha2Annotation: requiresV1Alpha2Value},
+	}}
 	forged := &alpha1.UnionTeamServiceAccounts{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{alpha1.RoutingAnnotation: "{}"}}}
 	normal := &alpha1.UnionTeamServiceAccounts{}
 	for _, tc := range []struct {
