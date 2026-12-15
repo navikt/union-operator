@@ -93,6 +93,32 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 		return ctrl.Result{}, err
 	}
 
+	// The API server strips TypeMeta on Get responses, so utsa.APIVersion and
+	// utsa.Kind are always empty. Derive the GVK from the scheme instead.
+	gvks, _, err := r.Scheme.ObjectKinds(utsa)
+	if err != nil || len(gvks) == 0 {
+		log.Error(err, "Failed to determine GVK for UnionTeamServiceAccounts")
+		return ctrl.Result{}, err
+	}
+
+	unionEnv := &uniontypes.UnionEnv{
+		Project:        utsa.Spec.Project,
+		Domain:         utsa.Spec.Domain,
+		Environment:    r.UnionConfig.Environment,
+		GCPProjectName: r.UnionConfig.GCPProjectName,
+		UTSAOwnerReference: &uniontypes.UTSAOwnerReference{
+			APIVersion: gvks[0].GroupVersion().String(),
+			Kind:       gvks[0].Kind,
+			Name:       utsa.Name,
+			UID:        utsa.UID,
+		},
+	}
+
+	serviceAccounts := make([]uniontypes.ServiceAccount, 0, len(utsa.Spec.ServiceAccounts))
+	for _, sa := range utsa.Spec.ServiceAccounts {
+		serviceAccounts = append(serviceAccounts, unionEnv.ServiceAccount(sa))
+	}
+
 	// Handle deletion: clean up all cross-namespace resources before allowing CR removal.
 	if !utsa.GetDeletionTimestamp().IsZero() {
 		if controllerutil.ContainsFinalizer(utsa, unionFinalizer) {

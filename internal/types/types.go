@@ -19,11 +19,13 @@ const (
 	UTSAKind                           = "UnionTeamServiceAccounts"
 	maxServiceAccountDisplayNameLength = 100
 	akImagePullSecretName              = "ak-registry-pull-secret"
+	maxDevBucketNameLength             = 59
 )
 
 type UnionDataplaneConfig struct {
 	GCPProjectName         string                 `yaml:"gcpProjectName"`
 	FastRegistrationBucket string                 `yaml:"fastRegistrationBucket"`
+	Environment            string                 `yaml:"environment"`
 	DataBucket             string                 `yaml:"dataBucket"`
 	OnpremHostMapFilePath  string                 `yaml:"onpremHostMapFilePath"`
 	AllowlistHistory       AllowlistHistoryConfig `yaml:"allowlistHistory"`
@@ -90,6 +92,7 @@ type UnionEnv struct {
 	UTSAOwnerReference *UTSAOwnerReference
 	Project            string
 	Domain             string
+	Environment        string
 	GCPProjectName     string
 }
 
@@ -138,7 +141,16 @@ func (u *UnionEnv) UnionDataBucket() string {
 	hash := sha256.Sum256([]byte(projectDomain))
 	hashStr := hex.EncodeToString(hash[:2])
 
-	return fmt.Sprintf("union-nav-metadata-%s-%s-%s", u.Project, u.Domain, hashStr)
+	bucketName := fmt.Sprintf("union-nav-metadata-%s-%s-%s", u.Project, u.Domain, hashStr)
+	if u.Environment == "dev" {
+		if len(bucketName) > maxDevBucketNameLength {
+			bucketName = bucketName[:maxDevBucketNameLength]
+		}
+		bucketName = bucketName + "-dev"
+		return bucketName
+	}
+
+	return bucketName
 }
 
 func (s *ServiceAccount) GoogleServiceAccountName() string {
