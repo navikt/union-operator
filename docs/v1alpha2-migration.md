@@ -55,6 +55,10 @@ Changing the CRD storage version affects new writes. It does not rewrite existin
 
 ## Rollout stages
 
+BigQuery needs no schema change for native TLS and TCP history. The operator keeps legacy external hosts as bare hostnames in `externalallowlist` and adds one entry per port for native destinations: `api.example.com:443` for TLS, `192.0.2.10:5432` for TCP, and `[2001:db8::1]:443` for IPv6 TCP. Legacy Cloud SQL stays in `cloudsqlallowlist`.
+
+The port separator does not identify the protocol. Queries infer the route type from the current API rules: native TLS uses a hostname and native TCP uses an IP. The history does not record the Gateway used. Before deploying, check any queries that assume every `externalallowlist` value is a bare hostname.
+
 ```mermaid
 flowchart TD
     A["Deploy the webhook-capable image<br/>Keep v1alpha1 reconciliation and storage"]

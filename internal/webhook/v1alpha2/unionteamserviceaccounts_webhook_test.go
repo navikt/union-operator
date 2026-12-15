@@ -170,7 +170,8 @@ func TestV1Alpha1CompatibilityPolicyChecksExistingObject(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result, _, err := evaluator.ForInput(t.Context(), &kubeadmission.VersionedAttributes{
-				VersionedOldObject: tc.old, VersionedObject: tc.next,
+				VersionedOldObject: kubeadmission.NewLazyObject(tc.old),
+				VersionedObject:    kubeadmission.NewLazyObject(tc.next),
 			}, &admissionv1.AdmissionRequest{}, admissioncel.OptionalVariableBindings{}, nil, celconfig.RuntimeCELCostBudget)
 			if err != nil {
 				t.Fatal(err)

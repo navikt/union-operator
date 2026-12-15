@@ -1,6 +1,7 @@
 package persist
 
 import (
+	"net/netip"
 	"reflect"
 	"testing"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"cloud.google.com/go/bigquery"
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
 	"github.com/navikt/union-operator/internal/adapter"
+	uniontypes "github.com/navikt/union-operator/internal/types"
 )
 
 func TestExtractAllowlistFromLegacyRuntimeModel(t *testing.T) {
@@ -36,5 +38,20 @@ func TestExtractAllowlistFromLegacyRuntimeModel(t *testing.T) {
 	p := &Persister{}
 	if got := p.extractAllowlistForServiceAccount(base, desired.ServiceAccounts[0]); !reflect.DeepEqual(got, want) {
 		t.Fatalf("changed allowlist history entry: got %#v, want %#v", got, want)
+	}
+}
+
+func TestExtractAllowlistRecordsTLSAndTCPDestinations(t *testing.T) {
+	sa := uniontypes.ServiceAccount{
+		TLSDestinations: []uniontypes.TLSDestination{{Host: "db.example.com", Ports: []int32{5432, 5433}}},
+		TCPDestinations: []uniontypes.TCPDestination{
+			{IP: netip.MustParseAddr("10.1.2.3"), Ports: []int32{9000}},
+			{IP: netip.MustParseAddr("2001:db8::1"), Ports: []int32{443}},
+		},
+	}
+	got := (&Persister{}).extractAllowlistForServiceAccount(allowListTableEntry{}, sa)
+
+	if want := []string{"db.example.com:5432", "db.example.com:5433", "10.1.2.3:9000", "[2001:db8::1]:443"}; !reflect.DeepEqual(got.ExternalAllowlist, want) {
+		t.Errorf("ExternalAllowlist = %v, want %v", got.ExternalAllowlist, want)
 	}
 }

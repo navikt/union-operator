@@ -3,6 +3,8 @@ package persist
 import (
 	"context"
 	"errors"
+	"net"
+	"strconv"
 
 	"cloud.google.com/go/bigquery"
 	uniontypes "github.com/navikt/union-operator/internal/types"
@@ -127,6 +129,12 @@ func (p *Persister) extractAllowlistForServiceAccount(tableEntry allowListTableE
 	for _, host := range sa.CloudSQL {
 		cloudSQLAllowList = append(cloudSQLAllowList, host.IP)
 	}
+	for _, dest := range sa.TLSDestinations {
+		externalAllowList = append(externalAllowList, withPorts(dest.Host, dest.Ports)...)
+	}
+	for _, dest := range sa.TCPDestinations {
+		externalAllowList = append(externalAllowList, withPorts(dest.IP.String(), dest.Ports)...)
+	}
 
 	return allowListTableEntry{
 		Team:              tableEntry.Team,
@@ -140,6 +148,15 @@ func (p *Persister) extractAllowlistForServiceAccount(tableEntry allowListTableE
 		GithubHash:        tableEntry.GithubHash,
 		CreatedTimestamp:  tableEntry.CreatedTimestamp,
 	}
+}
+
+// withPorts returns one "host:port" entry per port, bracketing IPv6 addresses.
+func withPorts(host string, ports []int32) []string {
+	entries := make([]string, 0, len(ports))
+	for _, port := range ports {
+		entries = append(entries, net.JoinHostPort(host, strconv.Itoa(int(port))))
+	}
+	return entries
 }
 
 func NewPersister(sink BigQuery) *Persister {
