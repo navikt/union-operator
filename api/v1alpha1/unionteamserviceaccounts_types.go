@@ -67,7 +67,7 @@ type Host struct {
 }
 
 func (a Host) Name() string {
-	if len(a.Host) <= 63 {
+	if len(a.Host) > 63 {
 		return "host-" + a.identifier()
 	}
 	return strings.ReplaceAll(a.Host, ".", "-")
@@ -77,7 +77,7 @@ func (a Host) Name() string {
 // Kubernetes label-value limit. The underscore separates this namespace from
 // literal DNS hostnames, which cannot contain underscores.
 func (a Host) LabelValue() string {
-	if len(a.Host) <= 63 {
+	if len(a.Host) > 63 {
 		return "host_" + a.identifier()
 	}
 	return a.Host
