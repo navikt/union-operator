@@ -57,15 +57,19 @@ func (r *Reconciler) CleanupUTSAServiceAccountAuthzPolicies(ctx context.Context,
 	return r.cleanupOwnedServiceAccountAuthzPolicies(ctx, utsa, nil)
 }
 
-// CleanupRemovedServiceAccountAuthzPolicies deletes AuthorizationPolicies in the
-// istio-egress namespace whose "service-account" label no longer matches any
-// service account in the desired state. This covers both external and
-// internal host-type policies, which are otherwise orphaned when a service
-// account is removed from the spec.
-func (r *Reconciler) CleanupRemovedServiceAccountAuthzPolicies(ctx context.Context, utsa *uniontypes.TeamServiceAccounts) error {
-	currentSAs := make(map[string]struct{}, len(utsa.ServiceAccounts))
+// PruneServiceAccountAuthzPolicies removes policies for deleted accounts
+// and legacy external policies for hosts no longer allowed by a retained account.
+func (r *Reconciler) PruneServiceAccountAuthzPolicies(ctx context.Context, utsa *uniontypes.TeamServiceAccounts) error {
+	currentSAs := make(map[string]map[string]struct{}, len(utsa.ServiceAccounts))
 	for _, sa := range utsa.ServiceAccounts {
-		currentSAs[sa.Name] = struct{}{}
+		hosts := make(map[string]struct{}, len(sa.ExternalAllowlist)+len(sa.CloudSQL))
+		for _, host := range sa.ExternalAllowlist {
+			hosts[hostLabelValue(host.Host)] = struct{}{}
+		}
+		for _, instance := range sa.CloudSQL {
+			hosts[hostLabelValue(instance.Host())] = struct{}{}
+		}
+		currentSAs[sa.Name] = hosts
 	}
 	return r.cleanupOwnedServiceAccountAuthzPolicies(ctx, utsa, currentSAs)
 }
@@ -73,7 +77,7 @@ func (r *Reconciler) CleanupRemovedServiceAccountAuthzPolicies(ctx context.Conte
 func (r *Reconciler) cleanupOwnedServiceAccountAuthzPolicies(
 	ctx context.Context,
 	utsa *uniontypes.TeamServiceAccounts,
-	keep map[string]struct{},
+	keep map[string]map[string]struct{},
 ) error {
 	env := utsa.UnionEnv
 	if env.OwnerUID() == "" {
@@ -84,8 +88,10 @@ func (r *Reconciler) cleanupOwnedServiceAccountAuthzPolicies(
 		return err
 	}
 	owned := make(map[string]struct{}, len(accounts.Items))
-	for _, sa := range utsa.ServiceAccounts {
-		owned[sa.Name] = struct{}{}
+	if keep == nil {
+		for _, sa := range utsa.ServiceAccounts {
+			owned[sa.Name] = struct{}{}
+		}
 	}
 	for _, account := range accounts.Items {
 		if env.Owns(&account) {
@@ -107,8 +113,14 @@ func (r *Reconciler) cleanupOwnedServiceAccountAuthzPolicies(
 	var errs []error
 	for _, ap := range apList.Items {
 		saName := ap.Labels["service-account"]
-		if _, ok := keep[saName]; ok {
-			continue
+		if hosts, retained := keep[saName]; retained {
+			host := ap.Labels["host"]
+			if host == "" || ap.Labels["host-type"] != hostTypeLabelExternal || ap.Labels[externalTLSLabel] == externalTLSValue {
+				continue
+			}
+			if _, allowed := hosts[host]; allowed {
+				continue
+			}
 		}
 		if _, ok := owned[saName]; !ok {
 			logf.FromContext(ctx).V(1).Info("Skipped AuthorizationPolicy without a ServiceAccount owned by this UTSA",
@@ -121,10 +133,10 @@ func (r *Reconciler) cleanupOwnedServiceAccountAuthzPolicies(
 			if apierrors.IsNotFound(err) {
 				continue
 			}
-			errs = append(errs, err)
+			errs = append(errs, fmt.Errorf("delete obsolete AuthorizationPolicy %s: %w", ap.Name, err))
 			continue
 		}
-		logf.FromContext(ctx).Info("Deleted orphaned AuthorizationPolicy for removed ServiceAccount",
+		logf.FromContext(ctx).Info("Deleted obsolete AuthorizationPolicy",
 			"name", ap.Name,
 			"namespace", ap.Namespace,
 			"serviceAccount", saName,

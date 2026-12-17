@@ -226,7 +226,7 @@ func (r *UnionTeamServiceAccountsReconciler) reconcileDesiredState(ctx context.C
 		return err
 	}
 	// Removed accounts still carry the ownership needed to scope policy cleanup.
-	if err := istioReconciler.CleanupRemovedServiceAccountAuthzPolicies(ctx, desired); err != nil {
+	if err := istioReconciler.PruneServiceAccountAuthzPolicies(ctx, desired); err != nil {
 		return err
 	}
 	if err := saReconciler.CreateOrUpdateServiceAccounts(ctx, desired.UnionEnv, desired.ServiceAccounts); err != nil {
