@@ -1,7 +1,7 @@
 apiVersion: kyverno.io/v1
 kind: ClusterPolicy
 metadata:
-  name: ensure-unique-union-config
+  name: validate-utsa-namespace-and-sa-uniqueness
   annotations:
     policies.kyverno.io/title: "Enforce Unique Union Service Accounts"
     policies.kyverno.io/description: "Allows multiple UnionTeamServiceAccounts resources per workload namespace, but rejects duplicate service account names within or across those resources."
