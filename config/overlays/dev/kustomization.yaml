@@ -3,9 +3,7 @@ kind: Kustomization
 resources:
   - ../../base/default
   - ../../base/admission
-# Enable after the operator image supports --webhook-port.
-# components:
-#   - ../../webhook
+  - ../../webhook
 patches:
   - path: service-account-patch.yaml
 configMapGenerator:
