@@ -105,7 +105,8 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 	}
 	bundle := []client.Object{gateway, toGateway}
 	for _, host := range slices.Sorted(maps.Keys(portsByHost)) {
-		meta := externalTLSMetadata((tlsRouteKey{host: host}).name())
+		destination := tlsRouteKey{host: host}
+		meta := externalTLSMetadata(destination.name())
 		meta.Labels["host"] = hostLabelValue(host)
 		meta.Annotations = hostAnnotations(host, "")
 		entry := &istionetworking.ServiceEntry{
@@ -127,6 +128,7 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 			ObjectMeta: *meta.DeepCopy(),
 			Spec:       networking.VirtualService{Hosts: []string{host}, Gateways: []string{meshGatewayName}},
 		}
+		virtual.Name = destination.readableName(ip, "mesh")
 		fromGateway := &istionetworking.DestinationRule{
 			ObjectMeta: meta,
 			Spec: networking.DestinationRule{
@@ -136,8 +138,8 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 		}
 		for _, port := range slices.Sorted(maps.Keys(portsByHost[host])) {
 			key := tlsRouteKey{host: host, port: port}
-			addExternalTLSRoute(key, key.displayName(ip), subnet, gateway, toGateway, entry, virtual)
-			bundle = append(bundle, newTunnelGatewayRoute(key))
+			addExternalTLSRoute(key, key.readableName(ip, ""), subnet, gateway, toGateway, entry, virtual)
+			bundle = append(bundle, newTunnelGatewayRoute(key, key.readableName(ip, "gateway")))
 		}
 		bundle = append(bundle, entry, virtual, fromGateway)
 	}
@@ -229,13 +231,19 @@ func externalTLSGatewaySelector() map[string]string {
 // The outer mTLS SNI identifies this host and port without matching legacy host policies.
 func (key tlsRouteKey) gatewaySNI() string { return key.name() + externalRouteSuffix }
 
-func (key tlsRouteKey) displayName(ip netip.Addr) string {
+func (key tlsRouteKey) readableName(ip netip.Addr, role string) string {
 	protocol, destination := "tls", key.host
 	if ip.IsValid() {
 		protocol, destination = "tcp", ip.String()
 	}
 	destination = destinationNameToken(destination)
-	suffix := fmt.Sprintf("-%d-%s", key.port, strings.TrimPrefix(key.name(), "tls-")[:16])
+	suffix := "-" + strings.TrimPrefix(key.name(), "tls-")[:16]
+	if role != "" {
+		suffix = "-" + role + suffix
+	}
+	if key.port != 0 {
+		suffix = fmt.Sprintf("-%d%s", key.port, suffix)
+	}
 	prefix := protocol + "-"
 	destination = strings.TrimRight(destination[:min(len(destination), 63-len(prefix)-len(suffix))], "-")
 	return prefix + destination + suffix
@@ -280,10 +288,10 @@ func addExternalTLSRoute(key tlsRouteKey, displayName, subnet string, gateway *i
 	entry.Spec.Ports = append(entry.Spec.Ports, &networking.ServicePort{Number: port, Name: fmt.Sprintf("%s-%d", strings.ToLower(protocol), port), Protocol: protocol})
 }
 
-func newTunnelGatewayRoute(key tlsRouteKey) *istionetworking.VirtualService {
+func newTunnelGatewayRoute(key tlsRouteKey, name string) *istionetworking.VirtualService {
 	// Istio picks the first TCP route for a matching server. Bind one route to each outer SNI.
 	return &istionetworking.VirtualService{
-		ObjectMeta: externalTLSMetadata(key.name() + "-gateway"),
+		ObjectMeta: externalTLSMetadata(name),
 		Spec: networking.VirtualService{
 			Hosts:    []string{key.gatewaySNI()},
 			Gateways: []string{externalTLSGatewayName},

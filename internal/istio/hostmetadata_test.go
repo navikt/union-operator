@@ -194,6 +194,7 @@ func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 		t.Fatalf("expected one two-port route: %v", objects)
 	}
 	assertExternalTLSRoutes(t, hostname, gateway, virtual, toGateway, policies, upstreams)
+	assertReadableVirtualServiceNames(t, objects, []string{"tls-tls-example-com-mesh-", "tls-tls-example-com-443-gateway-", "tls-tls-example-com-8443-gateway-"})
 	service.Spec.Ports = service.Spec.Ports[:1]
 	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
 		t.Fatalf("unconfigured port must reject the entire resource set: %v, %v", objects, err)
@@ -461,9 +462,34 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 		t.Fatalf("expected separate routes and policies for both IPs: %v", objects)
 	}
 	assertExactIPRoutes(t, routes, entries, subsets, policies, upstreams)
+	assertReadableVirtualServiceNames(t, objects, []string{
+		"tcp-192-0-2-10-mesh-", "tcp-192-0-2-10-3307-gateway-",
+		"tcp-2001-db8--10-mesh-", "tcp-2001-db8--10-3307-gateway-",
+	})
 	service.Spec.Ports = nil
 	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
 		t.Fatalf("an IP route must not use an unconfigured gateway port: %v, %v", objects, err)
+	}
+}
+
+func assertReadableVirtualServiceNames(t *testing.T, objects []client.Object, prefixes []string) {
+	t.Helper()
+	var names []string
+	for _, object := range objects {
+		if vs, ok := object.(*istionetworking.VirtualService); ok {
+			if problems := validation.IsDNS1123Label(vs.Name); len(problems) != 0 {
+				t.Fatalf("invalid VirtualService name %q: %v", vs.Name, problems)
+			}
+			names = append(names, vs.Name)
+		}
+	}
+	if len(names) != len(prefixes) {
+		t.Fatalf("expected one VirtualService per prefix, got %v", names)
+	}
+	for _, prefix := range prefixes {
+		if !slices.ContainsFunc(names, func(name string) bool { return strings.HasPrefix(name, prefix) }) {
+			t.Errorf("no VirtualService with prefix %q in %v", prefix, names)
+		}
 	}
 }
 
