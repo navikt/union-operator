@@ -4,213 +4,108 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	v1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
-// CleanupAllResources deletes all ServiceAccounts, IAMServiceAccounts, and
-// IAMPolicyMembers managed by this controller for the given UnionEnv.
-// This is called by the finalizer when the CR is being deleted.
 func (r *Reconciler) CleanupAllResources(ctx context.Context, unionEnv *uniontypes.UnionEnv) error {
-	log := logf.FromContext(ctx)
-	existing := &v1.ServiceAccountList{}
-
-	err := r.List(ctx, existing, client.MatchingLabels{
-		UnionProjectLabel: unionEnv.Project,
-		UnionDomainLabel:  unionEnv.Domain,
-	})
-	if err != nil {
-		log.Error(err, "Failed to list service accounts during cleanup", "project", unionEnv.Project, "domain", unionEnv.Domain)
-		return err
-	}
-
-	var errs []error
-	for _, sa := range existing.Items {
-		if err := r.cleanupServiceAccount(ctx, unionEnv.ServiceAccountByName(sa.Name)); err != nil {
-			log.Error(err, "Failed to cleanup service account resources during finalizer", "name", sa.Name)
-			errs = append(errs, err)
-			continue
-		}
-
-		if err := r.Delete(ctx, &sa); err != nil {
-			if !apierrors.IsNotFound(err) {
-				log.Error(err, "Failed to delete Kubernetes ServiceAccount during finalizer", "name", sa.Name)
-				errs = append(errs, err)
-			}
-		}
-	}
-
-	return errors.Join(errs...)
+	return r.cleanupRemovedServiceAccounts(ctx, unionEnv, nil)
 }
 
-func (r *Reconciler) CleanupRemovedServiceAccounts(ctx context.Context, unionEnv *uniontypes.UnionEnv, serviceAccounts []uniontypes.ServiceAccount) error {
-	log := logf.FromContext(ctx)
-	existing := &v1.ServiceAccountList{}
-
-	err := r.List(ctx, existing, client.MatchingLabels{
-		UnionProjectLabel: unionEnv.Project,
-		UnionDomainLabel:  unionEnv.Domain,
-	})
-	if err != nil {
-		log.Error(err, "Failed to list service accounts during cleanup", "project", unionEnv.Project, "domain", unionEnv.Domain)
-		return err
-	}
-
-	var errs []error
-	for _, sa := range existing.Items {
-		if !containsSA(sa.Name, serviceAccounts) {
-			if err := r.cleanupServiceAccount(ctx, unionEnv.ServiceAccountByName(sa.Name)); err != nil {
-				log.Error(err, "Failed to cleanup service account resources during finalizer", "name", sa.Name)
-				errs = append(errs, err)
-				continue
-			}
-
-			if err := r.Delete(ctx, &sa); err != nil {
-				if !apierrors.IsNotFound(err) {
-					log.Error(err, "Failed to delete Kubernetes ServiceAccount during finalizer", "name", sa.Name)
-					errs = append(errs, err)
-				}
-			}
-		}
-	}
-	return errors.Join(errs...)
-}
-
-func containsSA(saName string, serviceAccounts []uniontypes.ServiceAccount) bool {
-	for _, s := range serviceAccounts {
-		if s.Name == saName {
-			return true
-		}
-	}
-
-	return false
-}
-
-// cleanupServiceAccount deletes the IAMServiceAccount and all associated
-// IAMPolicyMembers for a given service account.
-func (r *Reconciler) cleanupServiceAccount(
+func (r *Reconciler) CleanupRemovedServiceAccounts(
 	ctx context.Context,
-	sa uniontypes.ServiceAccount,
+	unionEnv *uniontypes.UnionEnv,
+	serviceAccounts []uniontypes.ServiceAccount,
 ) error {
-	log := logf.FromContext(ctx)
-	var errs []error
-
-	if err := r.cleanupIAMPolicyMembers(ctx, sa); err != nil {
-		log.Error(err, "Failed to cleanup IAMPolicyMembers", "name", sa.Name)
-		errs = append(errs, err)
-	}
-
-	googleServiceAccount := &uniontypes.IAMServiceAccount{}
-	err := r.Get(
-		ctx,
-		types.NamespacedName{
-			Name:      sa.GoogleServiceAccountName(),
-			Namespace: sa.Namespace(),
-		},
-		googleServiceAccount,
-	)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			log.Info("IAMServiceAccount not found, skipping deletion", "name", sa.Name, "project", sa.Project, "domain", sa.Domain)
-			return errors.Join(errs...)
-		}
-		log.Error(err, "Failed to get IAMServiceAccount for deletion", "name", sa.Name)
-		errs = append(errs, err)
-		return errors.Join(errs...)
-	}
-
-	if err := r.Delete(ctx, googleServiceAccount); err != nil {
-		log.Error(err, "Failed to delete IAMServiceAccount", "name", sa.Name)
-		errs = append(errs, err)
-	}
-
-	return errors.Join(errs...)
+	return r.cleanupRemovedServiceAccounts(ctx, unionEnv, serviceAccounts)
 }
 
-// cleanupIAMPolicyMembers deletes the three IAMPolicyMember resources
-// (workload identity, data bucket, fast registration bucket) for a service account.
-func (r *Reconciler) cleanupIAMPolicyMembers(
-	ctx context.Context,
-	sa uniontypes.ServiceAccount,
-) error {
-	log := logf.FromContext(ctx)
-
-	policyMemberNames := []string{
-		fmt.Sprintf("%s-workload-identity-user", sa.Name),
-		fmt.Sprintf("%s-union-data-bucket-object-admin", sa.Name),
-		fmt.Sprintf("%s-union-fast-registration-bucket-viewer", sa.Name),
-	}
-
-	var errs []error
-	for _, name := range policyMemberNames {
-		existing := &uniontypes.IAMPolicyMember{}
-		err := r.Get(ctx, types.NamespacedName{
-			Name:      name,
-			Namespace: sa.Namespace(),
-		}, existing)
-		if err != nil {
-			if apierrors.IsNotFound(err) {
-				continue
-			}
-			log.Error(err, "Failed to get IAMPolicyMember for deletion", "name", name)
-			errs = append(errs, err)
-			continue
-		}
-
-		if err := r.Delete(ctx, existing); err != nil {
-			if !apierrors.IsNotFound(err) {
-				log.Error(err, "Failed to delete IAMPolicyMember", "name", name)
-				errs = append(errs, err)
-			}
-		}
-	}
-
-	return errors.Join(errs...)
-}
-
-// cleanupRemovedServiceAccounts deletes ServiceAccounts, IAMServiceAccounts and
-// IAMPolicyMembers for service accounts that are no longer present in the spec.
 func (r *Reconciler) cleanupRemovedServiceAccounts(
 	ctx context.Context,
 	unionEnv *uniontypes.UnionEnv,
 	serviceAccounts []uniontypes.ServiceAccount,
 ) error {
-	log := logf.FromContext(ctx)
-	existing := &v1.ServiceAccountList{}
+	if unionEnv.OwnerUID() == "" {
+		return fmt.Errorf("could not clean up service account resources without a UTSA UID")
+	}
 
-	err := r.List(ctx, existing, client.MatchingLabels{
-		UnionProjectLabel: unionEnv.Project,
-		UnionDomainLabel:  unionEnv.Domain,
-	})
+	accounts := make(map[string]struct{}, len(serviceAccounts))
+	iamAccounts := make(map[string]struct{}, len(serviceAccounts))
+	policyMembers := make(map[string]struct{}, 4*len(serviceAccounts))
+	for _, sa := range serviceAccounts {
+		accounts[sa.Name] = struct{}{}
+		iamAccounts[sa.GoogleServiceAccountName()] = struct{}{}
+		for _, suffix := range []string{
+			"workload-identity-user",
+			"union-data-bucket-object-admin",
+			"union-data-bucket-viewer",
+			"union-fast-registration-bucket-viewer",
+		} {
+			policyMembers[sa.Name+"-"+suffix] = struct{}{}
+		}
+	}
+
+	// List IAM resources independently so they are cleaned up even if the
+	// Kubernetes ServiceAccount has already been deleted.
+	for _, resources := range []struct {
+		list client.ObjectList
+		keep map[string]struct{}
+	}{
+		{&uniontypes.IAMPolicyMemberList{}, policyMembers},
+		{&uniontypes.IAMServiceAccountList{}, iamAccounts},
+		{&v1.ServiceAccountList{}, accounts},
+	} {
+		if err := r.cleanupOwnedResources(ctx, unionEnv, resources.list, resources.keep); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Reconciler) cleanupOwnedResources(
+	ctx context.Context,
+	unionEnv *uniontypes.UnionEnv,
+	list client.ObjectList,
+	keep map[string]struct{},
+) error {
+	if err := r.List(ctx, list, client.InNamespace(unionEnv.Namespace())); err != nil {
+		return err
+	}
+	items, err := meta.ExtractList(list)
 	if err != nil {
-		log.Error(err, "Failed to list ServiceAccounts", "project", unionEnv.Project, "domain", unionEnv.Domain)
 		return err
 	}
 
 	var errs []error
-	for _, k8sSa := range existing.Items {
-		if slices.ContainsFunc(serviceAccounts, func(s uniontypes.ServiceAccount) bool { return s.Name == k8sSa.Name }) {
+	for _, item := range items {
+		obj, ok := item.(client.Object)
+		if !ok {
+			return fmt.Errorf("could not clean up resource of type %T", item)
+		}
+		if !unionEnv.Owns(obj) {
 			continue
 		}
-
-		if err := r.cleanupServiceAccount(ctx, unionEnv.ServiceAccountByName(k8sSa.Name)); err != nil {
-			log.Error(err, "Failed to cleanup service account resources", "name", k8sSa.Name)
-			errs = append(errs, err)
+		if _, retained := keep[obj.GetName()]; retained {
 			continue
 		}
-
-		if err := r.Delete(ctx, &k8sSa); err != nil {
+		if err := r.Delete(ctx, obj, client.Preconditions{
+			UID:             new(obj.GetUID()),
+			ResourceVersion: new(obj.GetResourceVersion()),
+		}); err != nil {
 			if !apierrors.IsNotFound(err) {
-				log.Error(err, "Failed to delete Kubernetes ServiceAccount", "name", k8sSa.Name)
 				errs = append(errs, err)
 			}
+			continue
 		}
+		logf.FromContext(ctx).Info("Deleted removed service account resource",
+			"resourceType", fmt.Sprintf("%T", obj),
+			"name", obj.GetName(), "namespace", obj.GetNamespace(),
+			"utsaUID", unionEnv.OwnerUID())
 	}
 	return errors.Join(errs...)
 }

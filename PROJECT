@@ -17,4 +17,11 @@ resources:
   kind: UnionTeamServiceAccounts
   path: github.com/navikt/union-operator/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: data.nav.no
+  kind: UnionTeamServiceAccounts
+  path: github.com/navikt/union-operator/api/v1alpha2
+  version: v1alpha2
 version: "3"

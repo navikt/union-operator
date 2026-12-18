@@ -3,9 +3,11 @@ package persist
 import (
 	"context"
 	"errors"
+	"net"
+	"strconv"
 
 	"cloud.google.com/go/bigquery"
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	uniontypes "github.com/navikt/union-operator/internal/types"
 	"google.golang.org/api/googleapi"
 )
 
@@ -13,7 +15,7 @@ import (
 // allowlist history. Using an interface allows tests to inject a no-op without
 // requiring real GCP credentials.
 type AllowlistPersister interface {
-	PersistAllowlist(ctx context.Context, utsa *datanavnov1.UnionTeamServiceAccounts) error
+	PersistAllowlist(ctx context.Context, utsa *uniontypes.TeamServiceAccounts) error
 }
 
 type Persister struct {
@@ -70,7 +72,7 @@ func createAllowlistTableIfNotExists(ctx context.Context, bqClient *bigquery.Cli
 	return err
 }
 
-func (p *Persister) PersistAllowlist(ctx context.Context, utsa *datanavnov1.UnionTeamServiceAccounts) (err error) {
+func (p *Persister) PersistAllowlist(ctx context.Context, utsa *uniontypes.TeamServiceAccounts) (err error) {
 	bqClient, err := bigquery.NewClient(ctx, p.BigQuerySink.ProjectID)
 	if err != nil {
 		return err
@@ -88,8 +90,8 @@ func (p *Persister) PersistAllowlist(ctx context.Context, utsa *datanavnov1.Unio
 	table := bqClient.DatasetInProject(p.BigQuerySink.ProjectID, p.BigQuerySink.DatasetID).Table(p.BigQuerySink.TableID)
 
 	tableEntry := allowListTableEntry{
-		Team:        utsa.Spec.Project,
-		Environment: utsa.Spec.Domain,
+		Team:        utsa.Project,
+		Environment: utsa.Domain,
 	}
 
 	if githubActor, ok := utsa.Annotations["data.nav.no/github.actor"]; ok {
@@ -105,7 +107,7 @@ func (p *Persister) PersistAllowlist(ctx context.Context, utsa *datanavnov1.Unio
 	}
 	tableEntry.CreatedTimestamp = bigquery.NullTimestamp{Timestamp: utsa.CreationTimestamp.Time, Valid: true}
 
-	for _, sa := range utsa.Spec.ServiceAccounts {
+	for _, sa := range utsa.ServiceAccounts {
 		entry := p.extractAllowlistForServiceAccount(tableEntry, sa)
 		if err := table.Inserter().Put(ctx, entry); err != nil {
 			return err
@@ -114,7 +116,7 @@ func (p *Persister) PersistAllowlist(ctx context.Context, utsa *datanavnov1.Unio
 	return nil
 }
 
-func (p *Persister) extractAllowlistForServiceAccount(tableEntry allowListTableEntry, sa datanavnov1.UnionServiceAccount) allowListTableEntry {
+func (p *Persister) extractAllowlistForServiceAccount(tableEntry allowListTableEntry, sa uniontypes.ServiceAccount) allowListTableEntry {
 	internalAllowList := make([]string, 0, len(sa.InternalAllowlist))
 	externalAllowList := make([]string, 0, len(sa.ExternalAllowlist))
 	cloudSQLAllowList := make([]string, 0, len(sa.CloudSQL))
@@ -126,6 +128,12 @@ func (p *Persister) extractAllowlistForServiceAccount(tableEntry allowListTableE
 	}
 	for _, host := range sa.CloudSQL {
 		cloudSQLAllowList = append(cloudSQLAllowList, host.IP)
+	}
+	for _, dest := range sa.TLSDestinations {
+		externalAllowList = append(externalAllowList, withPorts(dest.Host, dest.Ports)...)
+	}
+	for _, dest := range sa.TCPDestinations {
+		externalAllowList = append(externalAllowList, withPorts(dest.IP.String(), dest.Ports)...)
 	}
 
 	return allowListTableEntry{
@@ -140,6 +148,15 @@ func (p *Persister) extractAllowlistForServiceAccount(tableEntry allowListTableE
 		GithubHash:        tableEntry.GithubHash,
 		CreatedTimestamp:  tableEntry.CreatedTimestamp,
 	}
+}
+
+// withPorts returns one "host:port" entry per port, bracketing IPv6 addresses.
+func withPorts(host string, ports []int32) []string {
+	entries := make([]string, 0, len(ports))
+	for _, port := range ports {
+		entries = append(entries, net.JoinHostPort(host, strconv.Itoa(int(port))))
+	}
+	return entries
 }
 
 func NewPersister(sink BigQuery) *Persister {

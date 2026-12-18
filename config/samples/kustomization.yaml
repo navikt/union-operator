@@ -1,4 +1,5 @@
 ## Append samples of your project ##
 resources:
 - v1_unionteamserviceaccounts.yaml
+# v1alpha2 remains unserved until API conversion is implemented.
 # +kubebuilder:scaffold:manifestskustomizesamples
