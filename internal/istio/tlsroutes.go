@@ -2,6 +2,7 @@ package istio
 
 import (
 	"crypto/sha256"
+	"encoding/base32"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -66,7 +67,7 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 					portsByHost[host] = make(map[int32]struct{})
 				}
 				portsByHost[host][port] = struct{}{}
-				policies = append(policies, newExternalTLSPolicy(sa, key, target))
+				policies = append(policies, newExternalTLSPolicy(sa, key, destination, target))
 			}
 			return nil
 		}
@@ -135,7 +136,7 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 		}
 		for _, port := range slices.Sorted(maps.Keys(portsByHost[host])) {
 			key := tlsRouteKey{host: host, port: port}
-			addExternalTLSRoute(key, subnet, gateway, toGateway, entry, virtual)
+			addExternalTLSRoute(key, key.displayName(ip), subnet, gateway, toGateway, entry, virtual)
 			bundle = append(bundle, newTunnelGatewayRoute(key))
 		}
 		bundle = append(bundle, entry, virtual, fromGateway)
@@ -228,26 +229,42 @@ func externalTLSGatewaySelector() map[string]string {
 // The outer mTLS SNI identifies this host and port without matching legacy host policies.
 func (key tlsRouteKey) gatewaySNI() string { return key.name() + externalRouteSuffix }
 
-func addExternalTLSRoute(key tlsRouteKey, subnet string, gateway *istionetworking.Gateway, toGateway *istionetworking.DestinationRule,
+func (key tlsRouteKey) displayName(ip netip.Addr) string {
+	protocol, destination := "tls", key.host
+	if ip.IsValid() {
+		protocol, destination = "tcp", ip.String()
+	}
+	destination = destinationNameToken(destination)
+	suffix := fmt.Sprintf("-%d-%s", key.port, strings.TrimPrefix(key.name(), "tls-")[:16])
+	prefix := protocol + "-"
+	destination = strings.TrimRight(destination[:min(len(destination), 63-len(prefix)-len(suffix))], "-")
+	return prefix + destination + suffix
+}
+
+func destinationNameToken(destination string) string {
+	return strings.Trim(strings.NewReplacer(".", "-", ":", "-").Replace(destination), "-")
+}
+
+func addExternalTLSRoute(key tlsRouteKey, displayName, subnet string, gateway *istionetworking.Gateway, toGateway *istionetworking.DestinationRule,
 	entry *istionetworking.ServiceEntry, virtual *istionetworking.VirtualService,
 ) {
 	name, sni, port := key.name(), key.gatewaySNI(), uint32(key.port)
 	const listener = externalTunnelPort
 	gateway.Spec.Servers = append(gateway.Spec.Servers, &networking.Server{
-		Name:  name,
+		Name:  displayName,
 		Port:  &networking.Port{Number: listener, Name: name, Protocol: tlsProtocol},
 		Hosts: []string{sni},
 		Tls:   &networking.ServerTLSSettings{Mode: networking.ServerTLSSettings_ISTIO_MUTUAL},
 	})
 	toGateway.Spec.Subsets = append(toGateway.Spec.Subsets, &networking.Subset{
-		Name: name,
+		Name: displayName,
 		TrafficPolicy: portLevelTrafficPolicy(&networking.TrafficPolicy_PortTrafficPolicy{
 			Port: &networking.PortSelector{Number: listener},
 			Tls:  &networking.ClientTLSSettings{Mode: networking.ClientTLSSettings_ISTIO_MUTUAL, Sni: sni},
 		}),
 	})
 	protocol := tlsProtocol
-	to := []*networking.RouteDestination{tlsDestination(externalGatewayHost, name, listener)}
+	to := []*networking.RouteDestination{tlsDestination(externalGatewayHost, displayName, listener)}
 	if subnet == "" {
 		virtual.Spec.Tls = append(virtual.Spec.Tls, &networking.TLSRoute{
 			Match: []*networking.TLSMatchAttributes{{Gateways: []string{meshGatewayName}, Port: port, SniHosts: []string{key.host}}},
@@ -288,10 +305,18 @@ func tlsDestination(host, subset string, port uint32) *networking.RouteDestinati
 	}}
 }
 
-func newExternalTLSPolicy(sa uniontypes.ServiceAccount, key tlsRouteKey, targetPort int32) *istiosecurity.AuthorizationPolicy {
+func newExternalTLSPolicy(sa uniontypes.ServiceAccount, key tlsRouteKey, destination string, targetPort int32) *istiosecurity.AuthorizationPolicy {
 	principal := fmt.Sprintf("cluster.local/ns/%s/sa/%s", sa.Namespace(), sa.Name)
 	hash := sha256.Sum256(fmt.Appendf(nil, "%s/%s", principal, key.name()))
-	meta := externalTLSMetadata(fmt.Sprintf("tls-%x", hash[:16]))
+	id := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hash[:8]))
+	suffix := fmt.Sprintf("-%d-%s", key.port, id)
+	destination = destinationNameToken(destination)
+	account := fmt.Sprintf("%s-%s-%s", sa.Project, sa.Domain, sa.Name)
+	// Keep the port and hash intact and reserve room for the destination.
+	budget := 63 - len(suffix) - 1
+	account = strings.TrimRight(account[:min(len(account), budget-min(len(destination), 12))], "-")
+	destination = strings.TrimRight(destination[:min(len(destination), budget-len(account))], "-")
+	meta := externalTLSMetadata(account + "-" + destination + suffix)
 	meta.Labels["project"] = sa.Project
 	meta.Labels["domain"] = sa.Domain
 	meta.Labels["service-account"] = sa.Name

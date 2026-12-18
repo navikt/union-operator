@@ -26,6 +26,36 @@ import (
 
 const longTestHost = "tenant-with-a-deliberately-long-identifier.environment.api.example.com"
 
+func TestExternalTLSPolicyNamesIdentifyCallerAndDestination(t *testing.T) {
+	sa := testServiceAccount()
+	caller := sa.Project + "-" + sa.Domain + "-" + sa.Name
+	other := sa
+	other.Name = "other"
+	names := make(map[string]bool)
+	for _, tc := range []struct {
+		account     uniontypes.ServiceAccount
+		key         tlsRouteKey
+		destination string
+		prefix      string
+	}{
+		{sa, tlsRouteKey{"api.example.com", 443}, "api.example.com", caller + "-api-example-com-443-"},
+		{sa, tlsRouteKey{"api.example.com", 8443}, "api.example.com", caller + "-api-example-com-8443-"},
+		{other, tlsRouteKey{"api.example.com", 443}, "api.example.com", sa.Project + "-" + sa.Domain + "-other-api-example-com-443-"},
+		{sa, tlsRouteKey{"synthetic", 3307}, "::1:abcd", caller + "-1-abcd-3307-"},
+		{sa, tlsRouteKey{longTestHost, 443}, longTestHost, caller + "-tenant-"},
+		{sa, tlsRouteKey{longTestHost + ".other", 443}, longTestHost + ".other", caller + "-tenant-"},
+	} {
+		name := newExternalTLSPolicy(tc.account, tc.key, tc.destination, 10443).Name
+		if problems := validation.IsDNS1123Label(name); len(problems) != 0 {
+			t.Fatalf("invalid policy name %q: %v", name, problems)
+		}
+		if !strings.HasPrefix(name, tc.prefix) || names[name] {
+			t.Fatalf("expected a distinct policy name starting with %q, got %q", tc.prefix, name)
+		}
+		names[name] = true
+	}
+}
+
 func TestExternalTLSSharedRouteOnlyGrantsCurrentOwners(t *testing.T) {
 	ctx := t.Context()
 	first := testServiceAccount()
@@ -234,22 +264,32 @@ func TestSharedExternalListenerKeepsRoutesSeparateBySNI(t *testing.T) {
 	}
 	expected := map[uint32]string{443: "example.com", 8443: "example.com", 3307: ""}
 	routes := make(map[string]uint32)
+	subsets := make(map[string]string)
+	meshSubsets := make(map[string]bool)
 	var gateway *istionetworking.Gateway
 	for _, object := range objects {
 		switch obj := object.(type) {
 		case *istionetworking.Gateway:
 			gateway = obj
+		case *istionetworking.DestinationRule:
+			if obj.Spec.Host == externalGatewayHost {
+				for _, subset := range obj.Spec.Subsets {
+					subsets[subset.TrafficPolicy.PortLevelSettings[0].Tls.Sni] = subset.Name
+				}
+			}
 		case *istionetworking.VirtualService:
 			if slices.Equal(obj.Spec.Gateways, []string{meshGatewayName}) {
 				for _, tls := range obj.Spec.Tls {
 					if tls.Route[0].Destination.Port.Number != 443 {
 						t.Fatal("mesh TLS traffic must use the shared gateway port")
 					}
+					meshSubsets[tls.Route[0].Destination.Subset] = true
 				}
 				for _, tcp := range obj.Spec.Tcp {
 					if tcp.Route[0].Destination.Port.Number != 443 {
 						t.Fatal("mesh TCP traffic must use the shared gateway port")
 					}
+					meshSubsets[tcp.Route[0].Destination.Subset] = true
 				}
 				continue
 			}
@@ -268,10 +308,25 @@ func TestSharedExternalListenerKeepsRoutesSeparateBySNI(t *testing.T) {
 	if gateway == nil || len(gateway.Spec.Servers) != 3 || len(routes) != 3 || len(expected) != 0 {
 		t.Fatalf("expected three independent SNI routes: routes=%v missing=%v", routes, expected)
 	}
+	assertSharedServerNames(t, gateway, routes, subsets, meshSubsets)
+}
+
+func assertSharedServerNames(t *testing.T, gateway *istionetworking.Gateway, routes map[string]uint32, subsets map[string]string, meshSubsets map[string]bool) {
+	t.Helper()
+	wantNames := map[uint32]string{
+		443: "tls-example-com-443-", 8443: "tls-example-com-8443-", 3307: "tcp-192-0-2-10-3307-",
+	}
 	for _, server := range gateway.Spec.Servers {
 		if len(server.Hosts) != 1 || routes[server.Hosts[0]] == 0 || server.Port.Number != 443 ||
 			server.Tls.Mode != networking.ServerTLSSettings_ISTIO_MUTUAL {
 			t.Fatalf("invalid shared gateway server: %v", server)
+		}
+		sni := server.Hosts[0]
+		if !strings.HasPrefix(server.Name, wantNames[routes[sni]]) || subsets[sni] != server.Name || !meshSubsets[server.Name] {
+			t.Fatalf("Gateway server, DestinationRule subset, and mesh route disagree on readable name %q for %q", server.Name, sni)
+		}
+		if sni != server.Port.Name+externalRouteSuffix || len(validation.IsDNS1123Label(server.Name)) != 0 {
+			t.Fatalf("expected a DNS-safe server name with unchanged port name and SNI: %v", server)
 		}
 	}
 }
