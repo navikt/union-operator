@@ -2,9 +2,12 @@ package istio
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"reflect"
+	"slices"
 
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	"google.golang.org/protobuf/proto"
@@ -31,12 +34,15 @@ func (e *ExternalTLSDestinationError) Unwrap() error { return e.err }
 
 // ReconcileExternalTLS manages the shared route set and only grants access to
 // service accounts whose live owner matches the requesting UTSA.
-func (r *Reconciler) ReconcileExternalTLS(ctx context.Context, reader client.Reader, accounts []uniontypes.ServiceAccount, current types.UID) error {
+func (r *Reconciler) ReconcileExternalTLS(ctx context.Context, reader client.Reader, accounts []uniontypes.ServiceAccount, current types.UID) (err error) {
+	defer func() {
+		err = errors.Join(err, r.retireCloudSQLRouting(ctx, reader))
+	}()
 	legacy := legacyRouteIndex(accounts)
 	var service *corev1.Service
 	var eligible []uniontypes.ServiceAccount
 	for _, sa := range accounts {
-		if len(sa.TLSDestinations)+len(sa.TCPDestinations) == 0 {
+		if len(sa.CloudSQL)+len(sa.TLSDestinations)+len(sa.TCPDestinations) == 0 {
 			continue
 		}
 		var actual corev1.ServiceAccount
@@ -71,6 +77,19 @@ func (r *Reconciler) ReconcileExternalTLS(ctx context.Context, reader client.Rea
 		}
 		sa.TLSDestinations = validatedTLSHosts(sa.TLSDestinations, legacy, service, report)
 		sa.TCPDestinations = validatedTLSIPs(sa.TCPDestinations, legacy, service, report)
+		if len(sa.CloudSQL) > 0 {
+			destinations := make([]uniontypes.TCPDestination, 0, len(sa.CloudSQL))
+			for _, instance := range sa.CloudSQL {
+				ip, err := netip.ParseAddr(instance.IP)
+				if err != nil {
+					report(fmt.Errorf("invalid Cloud SQL IP: %w", err))
+					continue
+				}
+				destinations = append(destinations, uniontypes.TCPDestination{IP: ip.Unmap(), Ports: []int32{cloudSQLPort}})
+			}
+			valid := validatedTLSIPs(destinations, legacy, service, report)
+			sa.TCPDestinations = append(slices.Clip(sa.TCPDestinations), valid...)
+		}
 	}
 	bundle, err := BuildExternalTLSResources(eligible, service)
 	if err != nil {

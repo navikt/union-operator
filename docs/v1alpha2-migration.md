@@ -35,14 +35,14 @@ flowchart TD
     PERSIST -->|"Write fails"| RETRY["Return error and retry reconciliation"]
 
     RECON --> SA["Kubernetes ServiceAccounts and Google Cloud IAM"]
-    RECON --> LEGACY["Ensure legacy HTTPS and Cloud SQL routes<br/>and AuthorizationPolicies"]
+    RECON --> LEGACY["Ensure external HTTP routes and AuthorizationPolicies"]
     RECON --> AUTHZ["Tighter policy cleanup: require the managed-by label<br/>and check ServiceAccount ownership"]
 
     LEGACY --> ALL["Read desired legacy hosts across all teams"]
     ALL -->|"Read fails"| STOP["Stop legacy host cleanup"]
-    ALL -->|"Read succeeds"| CLEAN["Remove stale hosts and matching legacy resources.<br/>Delete a shared Gateway if no desired hosts remain."]
+    ALL -->|"Read succeeds"| CLEAN["Remove stale external HTTP hosts and matching resources.<br/>Delete the HTTP Gateway if no desired hosts remain."]
 
-    ADAPT -->|"v1alpha2 mode"| TLS["Build dedicated external TLS and TCP routes<br/>for eligible, owned ServiceAccounts"]
+    ADAPT --> TLS["Build shared external routes for Cloud SQL and native TLS/TCP<br/>for eligible, owned ServiceAccounts"]
     TLS --> SYNC["Reconcile dedicated Istio resources.<br/>Do not adopt same-name objects without both operator labels."]
 
     classDef changed fill:#dbeafe,stroke:#2563eb,color:#111827
@@ -55,7 +55,7 @@ Changing the CRD storage version affects new writes. It does not rewrite existin
 
 ## Rollout stages
 
-BigQuery needs no schema change for native TLS and TCP history. The operator keeps legacy external hosts as bare hostnames in `externalallowlist` and adds one entry per port for native destinations: `api.example.com:443` for TLS, `192.0.2.10:5432` for TCP, and `[2001:db8::1]:443` for IPv6 TCP. Legacy Cloud SQL stays in `cloudsqlallowlist`.
+BigQuery needs no schema change for native TLS and TCP history. The operator keeps legacy external hosts as bare hostnames in `externalallowlist` and adds one entry per port for native destinations: `api.example.com:443` for TLS, `192.0.2.10:5432` for TCP, and `[2001:db8::1]:443` for IPv6 TCP. Cloud SQL stays in `cloudsqlallowlist`.
 
 The port separator does not identify the protocol. Queries infer the route type from the current API rules: native TLS uses a hostname and native TCP uses an IP. The history does not record the Gateway used. Before deploying, check any queries that assume every `externalallowlist` value is a bare hostname.
 
@@ -114,7 +114,7 @@ Stop before switching reconciliation if any check fails or the converted spec om
 
 #### 3. After switching reconciliation, before changing storage
 
-Compare both shared Gateway host lists against the baseline. Verify that legacy Cloud SQL still routes through `istio-egressgateway-cloudsql` and test connectivity from an existing workload. If a host disappears or a spec changes unexpectedly, stop before switching storage. Keep the webhook available and resume from the last verified inventory.
+Compare the Gateway host lists against the baseline and verify the [shared external listener](allowlist-routing.md#shared-external-listener-rollout). Test Cloud SQL connectivity from an existing workload. If a host disappears or a spec changes unexpectedly, stop before switching storage. Keep the webhook available and resume from the last verified inventory.
 
 #### 4. After setting v1alpha2 as the storage version
 
@@ -158,5 +158,5 @@ Rehearse with existing `v1alpha1` objects and the rollout's admission configurat
 
 When reviewing the converted object and the dry-run output, check these webhook-managed annotations. Do not edit them by hand.
 
-- `data.nav.no/v1alpha1-routing` is a JSON map of per-destination hints, not a copy of the old spec. The key is a generated hash of the ServiceAccount name and destination fields. The values identify legacy internal (`"i"`), external (`"e"`), and Cloud SQL (`"c"`) routes. For example, a converted Cloud SQL destination appears as an IP rule with `protocol: tcp` and `ports: [3307]`. Its `"c"` hint keeps it on `istio-egressgateway-cloudsql` rather than the new external TCP path.
+- `data.nav.no/v1alpha1-routing` is a JSON map of per-destination hints, not a copy of the old spec. The key is a generated hash of the ServiceAccount name and destination fields. The values identify legacy internal (`"i"`), external (`"e"`), and Cloud SQL (`"c"`) entries. A converted Cloud SQL destination appears as an IP rule with `protocol: tcp` and `ports: [3307]`. The `"c"` hint preserves its `v1alpha1` representation and history. Cloud SQL uses the shared external gateway in both API versions.
 - `data.nav.no/requires-v1alpha2: "true"` marks the whole object when it contains native v1alpha2 rules without legacy routing hints. The v1alpha1 API view cannot represent those rules. Check the v1alpha2 view when verifying that they survived a rewrite.

@@ -4,7 +4,6 @@ import (
 	"context"
 	"testing"
 
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
 	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
@@ -22,7 +21,6 @@ func TestAuthorizationPolicyCleanupRevokesOnlyTheAccountThatLostAnExternalHost(t
 	allowed := env.ServiceAccountByName("allowed")
 	revoked.ExternalAllowlist = []allowlist.Host{{Host: testHostVG}}
 	allowed.ExternalAllowlist = revoked.ExternalAllowlist
-	revoked.CloudSQL = []datanavnov1.CloudSQLInstance{{IP: "192.0.2.10"}}
 	unmanaged := cleanupTestPolicy(t, revoked.Name, env)
 	unmanaged.Name += "-unmanaged"
 	delete(unmanaged.Labels, managedByLabel)
@@ -71,8 +69,7 @@ func TestAuthorizationPolicyCleanupRevokesOnlyTheAccountThatLostAnExternalHost(t
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		cleanupTestPolicy(t, allowed.Name, env).Name:                          testHostVG,
-		(&authPolicyData{HostName: revoked.CloudSQL[0].Host()}).Name(revoked): revoked.CloudSQL[0].Host(),
+		cleanupTestPolicy(t, allowed.Name, env).Name: testHostVG,
 		unmanaged.Name: testHostVG,
 	}
 	for _, ap := range policies.Items {

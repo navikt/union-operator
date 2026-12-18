@@ -25,6 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -99,14 +100,14 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 			var desired *uniontypes.TeamServiceAccounts
 			if alpha2, ok := utsa.(*datanavnov2.UnionTeamServiceAccounts); ok {
 				desired = adapter.V1Alpha2Identity(alpha2, r.UnionConfig.GCPProjectName)
-				if err := r.reconcileExternalTLS(ctx, desired); err != nil {
-					return ctrl.Result{}, err
-				}
 			} else {
 				desired, err = adapt()
 				if err != nil {
 					return ctrl.Result{}, err
 				}
+			}
+			if err := r.reconcileExternalTLS(ctx, desired); err != nil {
+				return ctrl.Result{}, err
 			}
 			log.Info("Running finalizer cleanup", "project", desired.Project, "domain", desired.Domain)
 
@@ -143,12 +144,10 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 		desired.Environment = r.UnionConfig.Environment
 		err = r.reconcileDesiredState(ctx, desired)
 	}
-	if r.UseV1Alpha2 {
-		if desired == nil {
-			desired = adapter.V1Alpha2Identity(utsa.(*datanavnov2.UnionTeamServiceAccounts), r.UnionConfig.GCPProjectName)
-		}
-		err = errors.Join(err, r.reconcileExternalTLS(ctx, desired))
+	if desired == nil {
+		desired = adapter.V1Alpha2Identity(utsa.(*datanavnov2.UnionTeamServiceAccounts), r.UnionConfig.GCPProjectName)
 	}
+	err = errors.Join(err, r.reconcileExternalTLS(ctx, desired))
 	return ctrl.Result{}, errors.Join(err, r.updateOwnershipConflictStatus(ctx, utsa, conditions, err))
 }
 
@@ -235,9 +234,6 @@ func (r *UnionTeamServiceAccountsReconciler) reconcileDesiredState(ctx context.C
 	if err := istioReconciler.EnsureExternalHosts(ctx, desired.ServiceAccounts); err != nil {
 		return err
 	}
-	if err := istioReconciler.EnsureCloudSQLHosts(ctx, desired.ServiceAccounts); err != nil {
-		return err
-	}
 	if err := istioReconciler.EnsureAuthorizationPolicies(ctx, desired.ServiceAccounts); err != nil {
 		return err
 	}
@@ -287,26 +283,33 @@ func (r *UnionTeamServiceAccountsReconciler) reader() client.Reader {
 }
 
 func (r *UnionTeamServiceAccountsReconciler) reconcileExternalTLS(ctx context.Context, current *uniontypes.TeamServiceAccounts) error {
-	var list datanavnov2.UnionTeamServiceAccountsList
-	if err := r.reader().List(ctx, &list); err != nil {
+	reconciler := istio.Reconciler{Client: r.Client}
+	items, err := r.listWatchedUTSAs(ctx)
+	if err != nil {
 		return err
 	}
 	var accounts []uniontypes.ServiceAccount
-	for i := range list.Items {
-		item := &list.Items[i]
-		if !item.DeletionTimestamp.IsZero() {
+	for _, item := range items {
+		if !item.GetDeletionTimestamp().IsZero() {
 			continue
 		}
-		desired, err := adapter.V1Alpha2Routes(item, r.UnionConfig.GCPProjectName, r.OnpremHosts)
-		if err != nil {
-			if desired == nil {
-				return fmt.Errorf("read desired routes for %s: %w", client.ObjectKeyFromObject(item), err)
+		var desired *uniontypes.TeamServiceAccounts
+		switch obj := item.(type) {
+		case *datanavnov1.UnionTeamServiceAccounts:
+			desired = adapter.FromV1Alpha1(obj, r.UnionConfig.GCPProjectName)
+		case *datanavnov2.UnionTeamServiceAccounts:
+			desired, err = adapter.V1Alpha2Routes(obj, r.UnionConfig.GCPProjectName, r.OnpremHosts)
+			if err != nil {
+				if desired == nil {
+					return fmt.Errorf("read desired routes for %s: %w", client.ObjectKeyFromObject(item), err)
+				}
+				logf.FromContext(ctx).Error(err, "Could not interpret external TLS destinations", "resource", client.ObjectKeyFromObject(item))
 			}
-			logf.FromContext(ctx).Error(err, "Could not interpret external TLS destinations", "resource", client.ObjectKeyFromObject(item))
+		default:
+			return fmt.Errorf("unexpected UnionTeamServiceAccounts type %T", item)
 		}
 		accounts = append(accounts, desired.ServiceAccounts...)
 	}
-	reconciler := istio.Reconciler{Client: r.Client, OnpremHosts: r.OnpremHosts}
 	return reconciler.ReconcileExternalTLS(ctx, r.reader(), accounts, current.OwnerUID())
 }
 
@@ -314,25 +317,43 @@ func (r *UnionTeamServiceAccountsReconciler) reconcileExternalTLS(ctx context.Co
 func (r *UnionTeamServiceAccountsReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	obj, _, _ := r.watchedUTSA()
 	controller := ctrl.NewControllerManagedBy(mgr).For(obj).Named("unionteamserviceaccounts")
-	if r.UseV1Alpha2 {
-		controller.Owns(&corev1.ServiceAccount{})
-		controller.Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.externalGatewayRequests),
-			builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
-				return obj.GetNamespace() == istio.EgressNamespace && obj.GetName() == istio.ExternalGatewayServiceName
-			})))
-	}
+	controller.Owns(&corev1.ServiceAccount{})
+	controller.Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.externalGatewayRequests),
+		builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			return obj.GetNamespace() == istio.EgressNamespace && obj.GetName() == istio.ExternalGatewayServiceName
+		})))
 	return controller.Complete(r)
 }
 
 func (r *UnionTeamServiceAccountsReconciler) externalGatewayRequests(ctx context.Context, _ client.Object) []reconcile.Request {
-	var list datanavnov2.UnionTeamServiceAccountsList
-	if err := r.reader().List(ctx, &list); err != nil {
+	items, err := r.listWatchedUTSAs(ctx)
+	if err != nil {
 		logf.FromContext(ctx).Error(err, "Could not enqueue resources after external gateway Service changed")
 		return nil
 	}
-	requests := make([]reconcile.Request, 0, len(list.Items))
-	for i := range list.Items {
-		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+	requests := make([]reconcile.Request, 0, len(items))
+	for _, item := range items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(item)})
 	}
 	return requests
+}
+
+func (r *UnionTeamServiceAccountsReconciler) listWatchedUTSAs(ctx context.Context) ([]client.Object, error) {
+	var list client.ObjectList = &datanavnov1.UnionTeamServiceAccountsList{}
+	if r.UseV1Alpha2 {
+		list = &datanavnov2.UnionTeamServiceAccountsList{}
+	}
+	if err := r.reader().List(ctx, list); err != nil {
+		return nil, err
+	}
+	var objects []client.Object
+	err := meta.EachListItem(list, func(item runtime.Object) error {
+		obj, ok := item.(client.Object)
+		if !ok {
+			return fmt.Errorf("unexpected UnionTeamServiceAccounts list item %T", item)
+		}
+		objects = append(objects, obj)
+		return nil
+	})
+	return objects, err
 }

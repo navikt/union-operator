@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
-	"istio.io/api/networking/v1alpha3"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -44,11 +44,93 @@ func (r *Reconciler) CleanupUnusedHosts(ctx context.Context, utsas []uniontypes.
 		return err
 	}
 
-	if err := r.cleanupCloudSQLHosts(ctx, utsas); err != nil {
+	return nil
+}
+
+func (r *Reconciler) retireCloudSQLRouting(ctx context.Context, reader client.Reader) error {
+	gateway := &istionetworking.Gateway{}
+	err := reader.Get(ctx, client.ObjectKey{Namespace: EgressNamespace, Name: cloudSQLGatewayName}, gateway)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
+	if gateway.Labels[managedByLabel] != managedByValue {
+		return fmt.Errorf("cannot retire Cloud SQL Gateway %s: resource is not managed by union-operator", gateway.Name)
+	}
 
+	for _, server := range gateway.Spec.Servers {
+		if server.GetPort().GetNumber() != cloudSQLPort || server.GetPort().GetProtocol() != tlsProtocol {
+			return fmt.Errorf("cannot retire Cloud SQL Gateway %s: unexpected listener", gateway.Name)
+		}
+	}
+	for _, server := range gateway.Spec.Servers {
+		for _, host := range server.Hosts {
+			if err := r.retireCloudSQLHost(ctx, reader, host); err != nil {
+				return err
+			}
+		}
+	}
+	return r.deleteRetiredResource(ctx, gateway)
+}
+
+func (r *Reconciler) retireCloudSQLHost(ctx context.Context, reader client.Reader, host string) error {
+	ip, ok := strings.CutSuffix(host, ".cloudsql")
+	if !ok {
+		return fmt.Errorf("unexpected host on managed Cloud SQL Gateway: %q", host)
+	}
+	name := "cloudsql-" + ip
+	for _, resource := range []struct {
+		name string
+		obj  client.Object
+	}{
+		{name, &istionetworking.VirtualService{}},
+		{name, &istionetworking.ServiceEntry{}},
+		{name + "-to-gateway", &istionetworking.DestinationRule{}},
+		{name + "-from-gateway", &istionetworking.DestinationRule{}},
+	} {
+		err := reader.Get(ctx, client.ObjectKey{Namespace: EgressNamespace, Name: resource.name}, resource.obj)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		labels := resource.obj.GetLabels()
+		if labels[managedByLabel] != managedByValue || labels["host"] != hostLabelValue(host) || labels[externalTLSLabel] == externalTLSValue {
+			continue
+		}
+		if err := r.deleteRetiredResource(ctx, resource.obj); err != nil {
+			return err
+		}
+	}
+
+	var policies istiosecurity.AuthorizationPolicyList
+	if err := reader.List(ctx, &policies, inEgressNamespace(), client.MatchingLabels{
+		managedByLabel: managedByValue, "host": hostLabelValue(host), "host-type": hostTypeLabelExternal,
+	}); err != nil {
+		return err
+	}
+	for _, policy := range policies.Items {
+		rules := policy.Spec.Rules
+		if policy.Labels[externalTLSLabel] == externalTLSValue || len(rules) != 1 || len(rules[0].GetWhen()) != 1 {
+			continue
+		}
+		condition := rules[0].GetWhen()[0]
+		if condition.GetKey() == "connection.sni" && slices.Equal(condition.GetValues(), []string{host}) {
+			if err := r.deleteRetiredResource(ctx, policy); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func (r *Reconciler) deleteRetiredResource(ctx context.Context, obj client.Object) error {
+	return client.IgnoreNotFound(r.Delete(ctx, obj, client.Preconditions{
+		UID: new(obj.GetUID()), ResourceVersion: new(obj.GetResourceVersion()),
+	}))
 }
 
 // CleanupUTSAServiceAccountAuthzPolicies also removes owned policies for accounts
@@ -62,12 +144,9 @@ func (r *Reconciler) CleanupUTSAServiceAccountAuthzPolicies(ctx context.Context,
 func (r *Reconciler) PruneServiceAccountAuthzPolicies(ctx context.Context, utsa *uniontypes.TeamServiceAccounts) error {
 	currentSAs := make(map[string]map[string]struct{}, len(utsa.ServiceAccounts))
 	for _, sa := range utsa.ServiceAccounts {
-		hosts := make(map[string]struct{}, len(sa.ExternalAllowlist)+len(sa.CloudSQL))
+		hosts := make(map[string]struct{}, len(sa.ExternalAllowlist))
 		for _, host := range sa.ExternalAllowlist {
 			hosts[hostLabelValue(host.Host)] = struct{}{}
-		}
-		for _, instance := range sa.CloudSQL {
-			hosts[hostLabelValue(instance.Host())] = struct{}{}
 		}
 		currentSAs[sa.Name] = hosts
 	}
@@ -244,52 +323,6 @@ func (r *Reconciler) cleanupExternalHosts(ctx context.Context, utsas []uniontype
 		}
 	}
 
-	return nil
-}
-
-func (r *Reconciler) cleanupCloudSQLHosts(ctx context.Context, utsas []uniontypes.TeamServiceAccounts) error {
-	log := logf.FromContext(ctx)
-
-	cloudSQLHostsInUse := make(map[string]bool)
-	for _, utsa := range utsas {
-		for _, sa := range utsa.ServiceAccounts {
-			for _, cloudSQL := range sa.CloudSQL {
-				cloudSQLHostsInUse[cloudSQL.Host()] = true
-			}
-		}
-	}
-
-	gateway := &istionetworking.Gateway{}
-	err := r.Get(ctx, types.NamespacedName{Name: cloudSQLGatewayName, Namespace: EgressNamespace}, gateway)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			log.Info("Gateway not found, skipping cleanup")
-			return nil
-		}
-		return err
-	}
-
-	gatewayServers := []*v1alpha3.Server{}
-	for _, server := range gateway.Spec.Servers {
-		if server.Port.Protocol == tlsProtocol {
-			if _, ok := cloudSQLHostsInUse[server.Hosts[0]]; !ok {
-				if err := r.removeExternalHost(ctx, server.Hosts[0]); err != nil {
-					return err
-				}
-			} else {
-				gatewayServers = append(gatewayServers, server)
-			}
-		}
-	}
-
-	if len(gatewayServers) == 0 {
-		return r.Delete(ctx, gateway)
-	}
-
-	gateway.Spec.Servers = gatewayServers
-	if err := r.Update(ctx, gateway); err != nil {
-		return err
-	}
 	return nil
 }
 

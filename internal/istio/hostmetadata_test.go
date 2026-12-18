@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	alpha1 "github.com/navikt/union-operator/api/v1alpha1"
 	alpha2 "github.com/navikt/union-operator/api/v1alpha2"
 	"github.com/navikt/union-operator/internal/adapter"
 	"github.com/navikt/union-operator/internal/allowlist"
@@ -89,7 +88,7 @@ func TestExternalTLSSharedRouteOnlyGrantsCurrentOwners(t *testing.T) {
 		if err := c.List(ctx, &routes); err != nil {
 			t.Fatal(err)
 		}
-		if (len(step.grants) == 0 && len(routes.Items) != 0) || (len(step.grants) > 0 && len(routes.Items) != 1) {
+		if (len(step.grants) == 0 && len(routes.Items) != 0) || (len(step.grants) > 0 && len(routes.Items) != 2) {
 			t.Fatalf("unexpected shared route count %d for %v", len(routes.Items), step.grants)
 		}
 	}
@@ -116,7 +115,6 @@ func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 			Ports: []corev1.ServicePort{
 				{Name: "http2", Port: 80, TargetPort: intstr.FromInt32(8080), Protocol: corev1.ProtocolTCP},
 				{Name: "tls-443", Port: 443, TargetPort: intstr.FromInt32(10443), Protocol: corev1.ProtocolTCP},
-				{Name: "tls-8443", Port: 8443, TargetPort: intstr.FromInt32(18443), Protocol: corev1.ProtocolTCP},
 			},
 		},
 	}
@@ -128,12 +126,17 @@ func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 	var virtual *istionetworking.VirtualService
 	var toGateway *istionetworking.DestinationRule
 	policies := make(map[string][]string)
+	upstreams := make(map[string]*networking.Destination)
 	for _, object := range objects {
 		switch obj := object.(type) {
 		case *istionetworking.Gateway:
 			gateway = obj
 		case *istionetworking.VirtualService:
-			virtual = obj
+			if slices.Equal(obj.Spec.Gateways, []string{meshGatewayName}) {
+				virtual = obj
+			} else {
+				upstreams[obj.Spec.Hosts[0]] = obj.Spec.Tcp[0].Route[0].Destination
+			}
 		case *istionetworking.DestinationRule:
 			if obj.Spec.Host == externalGatewayHost {
 				toGateway = obj
@@ -157,11 +160,11 @@ func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 		}
 	}
 	if gateway == nil || virtual == nil || toGateway == nil || len(gateway.Spec.Servers) != 2 ||
-		len(virtual.Spec.Tls) != 2 || len(virtual.Spec.Tcp) != 2 || len(toGateway.Spec.Subsets) != 2 {
+		len(virtual.Spec.Tls) != 2 || len(upstreams) != 2 || len(toGateway.Spec.Subsets) != 2 {
 		t.Fatalf("expected one two-port route: %v", objects)
 	}
-	assertExternalTLSRoutes(t, hostname, gateway, virtual, toGateway, policies)
-	service.Spec.Ports = service.Spec.Ports[:2]
+	assertExternalTLSRoutes(t, hostname, gateway, virtual, toGateway, policies, upstreams)
+	service.Spec.Ports = service.Spec.Ports[:1]
 	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
 		t.Fatalf("unconfigured port must reject the entire resource set: %v, %v", objects, err)
 	}
@@ -174,31 +177,101 @@ func assertExternalTLSRoutes(
 	virtual *istionetworking.VirtualService,
 	toGateway *istionetworking.DestinationRule,
 	policies map[string][]string,
+	upstreams map[string]*networking.Destination,
 ) {
 	t.Helper()
 	for i, want := range []struct {
 		port       uint32
-		targetPort string
 		principals []string
 	}{
-		{443, "10443", []string{"cluster.local/ns/project-dev/sa/worker", "cluster.local/ns/project-dev/sa/reader"}},
-		{8443, "18443", []string{"cluster.local/ns/project-dev/sa/worker"}},
+		{443, []string{"cluster.local/ns/project-dev/sa/worker", "cluster.local/ns/project-dev/sa/reader"}},
+		{8443, []string{"cluster.local/ns/project-dev/sa/worker"}},
 	} {
 		server, subset := gateway.Spec.Servers[i], toGateway.Spec.Subsets[i]
 		meshMatch, to := virtual.Spec.Tls[i].Match[0], virtual.Spec.Tls[i].Route[0].Destination
-		from := virtual.Spec.Tcp[i].Route[0].Destination
+		outerTLS := subset.TrafficPolicy.PortLevelSettings[0].Tls
+		from := upstreams[outerTLS.Sni]
 		if meshMatch.Port != want.port || meshMatch.SniHosts[0] != hostname || to.Host != externalGatewayHost ||
-			to.Subset != subset.Name || to.Port.Number != want.port || from.Host != hostname || from.Port.Number != want.port {
+			to.Subset != subset.Name || to.Port.Number != 443 || from.GetHost() != hostname || from.GetPort().GetNumber() != want.port {
 			t.Fatalf("route on %d does not match client SNI and forward to the requested port", want.port)
 		}
-		outerTLS := subset.TrafficPolicy.PortLevelSettings[0].Tls
 		if server.Tls.Mode != networking.ServerTLSSettings_ISTIO_MUTUAL ||
 			outerTLS.Mode != networking.ClientTLSSettings_ISTIO_MUTUAL || outerTLS.Sni != server.Hosts[0] || outerTLS.Sni == hostname {
 			t.Fatalf("gateway and sidecar mTLS settings disagree on port %d", want.port)
 		}
-		got := policies[outerTLS.Sni+":"+want.targetPort]
+		got := policies[outerTLS.Sni+":10443"]
 		if !slices.Equal(got, want.principals) {
 			t.Fatalf("port %d allowed %v, want %v", want.port, got, want.principals)
+		}
+	}
+}
+
+func TestSharedExternalListenerKeepsRoutesSeparateBySNI(t *testing.T) {
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: externalGatewayName, Namespace: EgressNamespace},
+		Spec: corev1.ServiceSpec{
+			Selector: externalTLSGatewaySelector(),
+			Ports: []corev1.ServicePort{
+				{Name: "tls-443", Port: 443, TargetPort: intstr.FromInt32(10443), Protocol: corev1.ProtocolTCP},
+			},
+		},
+	}
+	desired, err := adapter.FromV1Alpha2(&alpha2.UnionTeamServiceAccounts{
+		Spec: alpha2.UnionTeamServiceAccountsSpec{
+			Project: "project", Domain: "dev",
+			ServiceAccounts: []alpha2.UnionServiceAccount{{Name: "worker", Allowlist: []alpha2.Host{
+				{Host: "example.com", Protocol: "tcp", Ports: []int32{443, 8443}},
+				{IP: "192.0.2.10", Protocol: "tcp", Ports: []int32{3307}},
+			}}},
+		},
+	}, "gcp-project", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := map[uint32]string{443: "example.com", 8443: "example.com", 3307: ""}
+	routes := make(map[string]uint32)
+	var gateway *istionetworking.Gateway
+	for _, object := range objects {
+		switch obj := object.(type) {
+		case *istionetworking.Gateway:
+			gateway = obj
+		case *istionetworking.VirtualService:
+			if slices.Equal(obj.Spec.Gateways, []string{meshGatewayName}) {
+				for _, tls := range obj.Spec.Tls {
+					if tls.Route[0].Destination.Port.Number != 443 {
+						t.Fatal("mesh TLS traffic must use the shared gateway port")
+					}
+				}
+				for _, tcp := range obj.Spec.Tcp {
+					if tcp.Route[0].Destination.Port.Number != 443 {
+						t.Fatal("mesh TCP traffic must use the shared gateway port")
+					}
+				}
+				continue
+			}
+			if len(obj.Spec.Hosts) != 1 || len(obj.Spec.Tcp) != 1 || obj.Spec.Tcp[0].Match[0].Port != 443 {
+				t.Fatalf("expected exactly one gateway TCP route bound to a single SNI: %v", &obj.Spec)
+			}
+			destination := obj.Spec.Tcp[0].Route[0].Destination
+			wantHost, ok := expected[destination.Port.Number]
+			if !ok || (wantHost != "" && wantHost != destination.Host) {
+				t.Fatalf("unexpected upstream destination: %v", destination)
+			}
+			delete(expected, destination.Port.Number)
+			routes[obj.Spec.Hosts[0]] = destination.Port.Number
+		}
+	}
+	if gateway == nil || len(gateway.Spec.Servers) != 3 || len(routes) != 3 || len(expected) != 0 {
+		t.Fatalf("expected three independent SNI routes: routes=%v missing=%v", routes, expected)
+	}
+	for _, server := range gateway.Spec.Servers {
+		if len(server.Hosts) != 1 || routes[server.Hosts[0]] == 0 || server.Port.Number != 443 ||
+			server.Tls.Mode != networking.ServerTLSSettings_ISTIO_MUTUAL {
+			t.Fatalf("invalid shared gateway server: %v", server)
 		}
 	}
 }
@@ -264,7 +337,7 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: externalGatewayName, Namespace: EgressNamespace},
 		Spec: corev1.ServiceSpec{
 			Selector: map[string]string{"app": externalGatewayName, "istio": "egressgateway"},
-			Ports:    []corev1.ServicePort{{Name: "tls-3307", Port: 3307, TargetPort: intstr.FromInt32(13307), Protocol: corev1.ProtocolTCP}},
+			Ports:    []corev1.ServicePort{{Name: "tls-443", Port: 443, TargetPort: intstr.FromInt32(10443), Protocol: corev1.ProtocolTCP}},
 		},
 	}
 	want := map[string]string{"192.0.2.10/32": "192.0.2.10", "2001:db8::10/128": "2001:db8::10"}
@@ -291,6 +364,7 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 	policies := make(map[string]bool)
 	subsets := make(map[string]string)
 	var routes []*istionetworking.VirtualService
+	upstreams := make(map[string]*networking.Destination)
 	for _, object := range objects {
 		switch obj := object.(type) {
 		case *istionetworking.ServiceEntry:
@@ -313,11 +387,15 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 				t.Fatal("gateway must not originate TLS to the target IP")
 			}
 		case *istionetworking.VirtualService:
-			routes = append(routes, obj)
+			if slices.Equal(obj.Spec.Gateways, []string{meshGatewayName}) {
+				routes = append(routes, obj)
+			} else {
+				upstreams[obj.Spec.Hosts[0]] = obj.Spec.Tcp[0].Route[0].Destination
+			}
 		case *istiosecurity.AuthorizationPolicy:
 			rule := obj.Spec.Rules[0]
 			if !slices.Equal(rule.From[0].Source.Principals, []string{"cluster.local/ns/project-dev/sa/worker"}) ||
-				!slices.Equal(rule.To[0].Operation.Ports, []string{"13307"}) || rule.When[0].Key != testSNICondition ||
+				!slices.Equal(rule.To[0].Operation.Ports, []string{"10443"}) || rule.When[0].Key != testSNICondition ||
 				obj.Spec.GetSelector().GetMatchLabels()["app"] != externalGatewayName {
 				t.Fatalf("unexpected IP route authorization: %v", &obj.Spec)
 			}
@@ -327,12 +405,7 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 	if len(entries) != len(want) || len(routes) != len(want) || len(policies) != len(want) {
 		t.Fatalf("expected separate routes and policies for both IPs: %v", objects)
 	}
-	assertExactIPRoutes(t, routes, entries, subsets, policies)
-	legacy := uniontypes.ServiceAccount{CloudSQL: []alpha1.CloudSQLInstance{{IP: "192.0.2.10"}}}
-	accounts := append(slices.Clone(desired.ServiceAccounts), legacy)
-	if objects, err := BuildExternalTLSResources(accounts, service); err == nil || objects != nil {
-		t.Fatalf("an IP already claimed by legacy Cloud SQL must not produce competing routes: %v, %v", objects, err)
-	}
+	assertExactIPRoutes(t, routes, entries, subsets, policies, upstreams)
 	service.Spec.Ports = nil
 	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
 		t.Fatalf("an IP route must not use an unconfigured gateway port: %v, %v", objects, err)
@@ -341,18 +414,20 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 
 func assertExactIPRoutes(
 	t *testing.T, routes []*istionetworking.VirtualService, entries, subsets map[string]string, policies map[string]bool,
+	upstreams map[string]*networking.Destination,
 ) {
 	t.Helper()
 	for _, route := range routes {
-		if len(route.Spec.Tls) != 0 || len(route.Spec.Tcp) != 2 {
+		if len(route.Spec.Tls) != 0 || len(route.Spec.Tcp) != 1 {
 			t.Fatalf("IP routing must use TCP on both hops: %v", &route.Spec)
 		}
-		mesh, gateway := route.Spec.Tcp[0], route.Spec.Tcp[1]
-		to, from := mesh.Route[0].Destination, gateway.Route[0].Destination
+		mesh := route.Spec.Tcp[0]
+		to := mesh.Route[0].Destination
+		from := upstreams[subsets[to.Subset]]
 		match := mesh.Match[0]
-		if entries[from.Host] == "" || !slices.Equal(match.DestinationSubnets, []string{entries[from.Host]}) ||
-			!slices.Equal(match.Gateways, []string{meshGatewayName}) || match.Port != 3307 || from.Port.Number != 3307 ||
-			to.Host != externalGatewayHost || to.Port.Number != 3307 || !policies[subsets[to.Subset]] {
+		if entries[from.GetHost()] == "" || !slices.Equal(match.DestinationSubnets, []string{entries[from.GetHost()]}) ||
+			!slices.Equal(match.Gateways, []string{meshGatewayName}) || match.Port != 3307 || from.GetPort().GetNumber() != 3307 ||
+			to.Host != externalGatewayHost || to.Port.Number != 443 || !policies[subsets[to.Subset]] {
 			t.Fatalf("route does not bind an exact IP and port to its mTLS grant: %v", &route.Spec)
 		}
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
 	"github.com/navikt/union-operator/internal/allowlist"
 	"istio.io/api/networking/v1alpha3"
 	istionetworkingmodels "istio.io/api/networking/v1beta1"
@@ -71,39 +70,6 @@ func newExternalHostDestinationRuleFromGateway(host allowlist.Host) *istionetwor
 			Tls: &istionetworkingmodels.ClientTLSSettings{
 				Mode: istionetworkingmodels.ClientTLSSettings_SIMPLE,
 				Sni:  host.Host,
-			},
-		})
-}
-
-func newCloudSQLDestinationRuleToGateway(cloudSQL datanavnov1.CloudSQLInstance) *istionetworking.DestinationRule {
-	return newDestinationRuleWithSubset(
-		fmt.Sprintf("%s-to-gateway", cloudSQL.Name()),
-		egressToGatewayLabel,
-		cloudSQLGatewayHost,
-		cloudSQL.Host(),
-		cloudSQL.Name(),
-		&v1alpha3.TrafficPolicy_PortTrafficPolicy{
-			Port: &istionetworkingmodels.PortSelector{
-				Number: cloudSQLPort,
-			},
-			Tls: &istionetworkingmodels.ClientTLSSettings{
-				Mode: istionetworkingmodels.ClientTLSSettings_ISTIO_MUTUAL,
-				Sni:  cloudSQL.Host(),
-			},
-		})
-}
-
-func newCloudSQLDestinationRuleFromGateway(cloudSQL datanavnov1.CloudSQLInstance) *istionetworking.DestinationRule {
-	return newDestinationRule(
-		fmt.Sprintf("%s-from-gateway", cloudSQL.Name()),
-		egressFromGatewayLabel,
-		cloudSQL.Host(),
-		&v1alpha3.TrafficPolicy_PortTrafficPolicy{
-			Port: &istionetworkingmodels.PortSelector{
-				Number: cloudSQLPort,
-			},
-			Tls: &istionetworkingmodels.ClientTLSSettings{
-				Mode: istionetworkingmodels.ClientTLSSettings_DISABLE,
 			},
 		})
 }

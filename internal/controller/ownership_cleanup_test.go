@@ -13,6 +13,7 @@ import (
 	"github.com/navikt/union-operator/internal/istio"
 	"github.com/navikt/union-operator/internal/serviceaccount"
 	uniontypes "github.com/navikt/union-operator/internal/types"
+	networking "istio.io/api/networking/v1beta1"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +26,143 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func TestCloudSQLCutoverToSharedExternalGateway(t *testing.T) {
+	for _, version := range []string{"v1alpha1", "v1alpha2"} {
+		t.Run(version, func(t *testing.T) {
+			ctx := t.Context()
+			instance := datanavnov1.CloudSQLInstance{IP: "192.0.2.10"}
+			legacy := &datanavnov1.UnionTeamServiceAccounts{
+				ObjectMeta: metav1.ObjectMeta{Name: "owner", Namespace: "project-domain", UID: "owner-uid"},
+				Spec: datanavnov1.UnionTeamServiceAccountsSpec{
+					Project: "project", Domain: "domain",
+					ServiceAccounts: []datanavnov1.UnionServiceAccount{{Name: "worker", CloudSQL: []datanavnov1.CloudSQLInstance{instance}}},
+				},
+			}
+			var utsa client.Object = legacy
+			if version == "v1alpha2" {
+				converted := &datanavnov2.UnionTeamServiceAccounts{}
+				if err := legacy.ConvertTo(converted); err != nil {
+					t.Fatal(err)
+				}
+				utsa = converted
+			}
+			scheme := runtime.NewScheme()
+			for _, add := range []func(*runtime.Scheme) error{
+				corev1.AddToScheme, datanavnov1.AddToScheme, datanavnov2.AddToScheme, uniontypes.AddToScheme,
+				istionetworking.AddToScheme, istiosecurity.AddToScheme,
+			} {
+				if err := add(scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+			legacyGateway := &istionetworking.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Namespace: istio.EgressNamespace, Name: "istio-egressgateway-cloudsql",
+					Labels: map[string]string{"app.kubernetes.io/managed-by": "union-operator"}},
+				Spec: networking.Gateway{Servers: []*networking.Server{{
+					Port: &networking.Port{Number: 3307, Protocol: "TLS"}, Hosts: []string{instance.Host()},
+				}}},
+			}
+			oldMeta := metav1.ObjectMeta{Namespace: istio.EgressNamespace, Name: instance.Name(),
+				Labels: map[string]string{"app.kubernetes.io/managed-by": "union-operator", "host": instance.Host()}}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(utsa).
+				WithObjects(utsa, legacyGateway, &istionetworking.ServiceEntry{ObjectMeta: oldMeta}).Build()
+			r := UnionTeamServiceAccountsReconciler{
+				Client: c, UseV1Alpha2: version == "v1alpha2", UnionConfig: &uniontypes.UnionDataplaneConfig{GCPProjectName: "gcp-project"},
+				Persister: noOpPersister{},
+			}
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(utsa)}
+			reconcile := func() error {
+				_, err := r.Reconcile(ctx, request)
+				return err
+			}
+			var missingListener *istio.ExternalTLSDestinationError
+			if err := reconcile(); !errors.As(err, &missingListener) {
+				t.Fatalf("expected missing listener to reject destination, got %v", err)
+			}
+			for _, obj := range []client.Object{legacyGateway, &istionetworking.ServiceEntry{ObjectMeta: oldMeta}} {
+				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); !apierrors.IsNotFound(err) {
+					t.Fatalf("legacy resource %T remained available without shared listener: %v", obj, err)
+				}
+			}
+			service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+				Name: istio.ExternalGatewayServiceName, Namespace: istio.EgressNamespace,
+			}, Spec: corev1.ServiceSpec{
+				Selector: map[string]string{"app": istio.ExternalGatewayServiceName, "istio": "egressgateway"},
+				Ports:    []corev1.ServicePort{{Name: "tls-443", Protocol: corev1.ProtocolTCP, Port: 443, TargetPort: intstr.FromInt32(10443)}},
+			}}
+			if err := c.Create(ctx, service); err != nil {
+				t.Fatal(err)
+			}
+			if err := reconcile(); err != nil {
+				t.Fatal(err)
+			}
+			assertSharedCloudSQLRoute(t, c, instance.IP)
+			for _, resource := range []struct {
+				key client.ObjectKey
+				obj client.Object
+			}{
+				{client.ObjectKeyFromObject(legacyGateway), &istionetworking.Gateway{}},
+				{client.ObjectKey{Namespace: istio.EgressNamespace, Name: instance.Name()}, &istionetworking.ServiceEntry{}},
+				{client.ObjectKey{Namespace: istio.EgressNamespace, Name: instance.Name()}, &istionetworking.VirtualService{}},
+				{client.ObjectKey{Namespace: istio.EgressNamespace, Name: instance.Name() + "-to-gateway"}, &istionetworking.DestinationRule{}},
+				{client.ObjectKey{Namespace: istio.EgressNamespace, Name: instance.Name() + "-from-gateway"}, &istionetworking.DestinationRule{}},
+			} {
+				if err := c.Get(ctx, resource.key, resource.obj); !apierrors.IsNotFound(err) {
+					t.Fatalf("legacy resource %T %s not retired: %v", resource.obj, resource.key, err)
+				}
+			}
+			if err := c.Delete(ctx, utsa); err != nil {
+				t.Fatal(err)
+			}
+			if err := reconcile(); err != nil {
+				t.Fatal(err)
+			}
+			var entries istionetworking.ServiceEntryList
+			if err := c.List(ctx, &entries); err != nil || len(entries.Items) != 0 {
+				t.Fatalf("Cloud SQL destinations left after deletion: %v, %v", entries.Items, err)
+			}
+		})
+	}
+}
+
+func assertSharedCloudSQLRoute(t *testing.T, c client.Client, ip string) {
+	t.Helper()
+	ctx := t.Context()
+	var entries istionetworking.ServiceEntryList
+	if err := c.List(ctx, &entries, client.MatchingLabels{"data.nav.no/external-tls": "true"}); err != nil || len(entries.Items) != 1 {
+		t.Fatalf("expected one TCP destination: %v, %v", entries.Items, err)
+	}
+	entry := &entries.Items[0].Spec
+	if !slices.Equal(entry.Addresses, []string{ip + "/32"}) || entry.GetPorts()[0].GetNumber() != 3307 {
+		t.Fatalf("Cloud SQL client address or port changed: %v", entry)
+	}
+	var gateway istionetworking.Gateway
+	key := client.ObjectKey{Namespace: istio.EgressNamespace, Name: istio.ExternalGatewayServiceName + "-tls"}
+	if err := c.Get(ctx, key, &gateway); err != nil {
+		t.Fatal(err)
+	}
+	server := gateway.Spec.Servers[0]
+	if server.GetPort().GetNumber() != 443 || server.GetTls().GetMode() != networking.ServerTLSSettings_ISTIO_MUTUAL {
+		t.Fatalf("expected shared listener with outer mTLS: %v", server)
+	}
+	var policies istiosecurity.AuthorizationPolicyList
+	if err := c.List(ctx, &policies); err != nil || len(policies.Items) != 2 {
+		t.Fatalf("expected only default deny and a scoped Cloud SQL grant: %v, %v", policies.Items, err)
+	}
+	for i := range policies.Items {
+		rules := policies.Items[i].Spec.Rules
+		if len(rules) == 0 {
+			continue
+		}
+		rule := rules[0]
+		if !slices.Equal(rule.From[0].Source.Principals, []string{"cluster.local/ns/project-domain/sa/worker"}) ||
+			!slices.Equal(rule.To[0].Operation.Ports, []string{"10443"}) || rule.When[0].Key != "connection.sni" ||
+			!slices.Equal(rule.When[0].Values, server.Hosts) {
+			t.Fatalf("expected authorization bound to principal, targetPort and SNI: %v", rule)
+		}
+	}
+}
 
 func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	ctx := t.Context()
@@ -50,7 +188,7 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 		Name: istio.ExternalGatewayServiceName, Namespace: istio.EgressNamespace,
 	}, Spec: corev1.ServiceSpec{
 		Selector: map[string]string{"app": istio.ExternalGatewayServiceName, "istio": "egressgateway"},
-		Ports:    []corev1.ServicePort{{Name: "tls-db", Protocol: corev1.ProtocolTCP, Port: 5432, TargetPort: intstr.FromInt32(15432)}},
+		Ports:    []corev1.ServicePort{{Name: "tls-443", Protocol: corev1.ProtocolTCP, Port: 443, TargetPort: intstr.FromInt32(10443)}},
 	}}
 	iam := &uniontypes.IAMPolicyMember{ObjectMeta: metav1.ObjectMeta{
 		Name: "worker-workload-identity-user", Namespace: legacy.Namespace,
@@ -80,7 +218,7 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	if err := reconcile(); err != nil {
 		t.Fatal(err)
 	}
-	assertLegacyAndTCPPolicies(t, c, "15432")
+	assertLegacyAndTCPPolicies(t, c, 2)
 	if err := c.Get(ctx, client.ObjectKeyFromObject(iam), iam); err != nil {
 		t.Fatal(err)
 	}
@@ -91,14 +229,6 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(gateway), gateway); err != nil {
 		t.Fatal(err)
 	}
-	gateway.Spec.Ports[0].TargetPort = intstr.FromInt32(25432)
-	if err := c.Update(ctx, gateway); err != nil {
-		t.Fatal(err)
-	}
-	if err := reconcile(); err != nil {
-		t.Fatal(err)
-	}
-	assertLegacyAndTCPPolicies(t, c, "25432")
 	if err := c.Delete(ctx, gateway); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +236,7 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	if err := reconcile(); !errors.As(err, &rejected) {
 		t.Fatalf("expected a port validation error after gateway removal, got %v", err)
 	}
-	assertLegacyAndTCPPolicies(t, c, "")
+	assertLegacyAndTCPPolicies(t, c, 0)
 	if err := c.Get(ctx, request.NamespacedName, utsa); err != nil {
 		t.Fatal(err)
 	}
@@ -117,6 +247,10 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	if err := c.Update(ctx, utsa); err != nil {
 		t.Fatal(err)
 	}
+	gateway.ResourceVersion = ""
+	if err := c.Create(ctx, gateway); err != nil {
+		t.Fatal(err)
+	}
 	if err := reconcile(); err != nil {
 		t.Fatal(err)
 	}
@@ -124,19 +258,20 @@ func TestV1Alpha2ReconcileKeepsLegacyAccessAndRevokesTCP(t *testing.T) {
 	if err := c.List(ctx, &entries, client.MatchingLabels{"data.nav.no/external-tls": "true"}); err != nil {
 		t.Fatal(err)
 	}
-	if len(entries.Items) != 0 {
-		t.Fatalf("left unused native TCP routes: %v", entries.Items)
+	if len(entries.Items) != 1 || !slices.Equal(entries.Items[0].Spec.Addresses, []string{"192.0.2.10/32"}) {
+		t.Fatalf("expected only the Cloud SQL route after gateway restoration: %v", entries.Items)
 	}
+	assertLegacyAndTCPPolicies(t, c, 1)
 }
 
-func assertLegacyAndTCPPolicies(t *testing.T, c client.Client, wantTargetPort string) {
+func assertLegacyAndTCPPolicies(t *testing.T, c client.Client, wantTCPGrants int) {
 	t.Helper()
 	var list istiosecurity.AuthorizationPolicyList
 	if err := c.List(t.Context(), &list); err != nil {
 		t.Fatal(err)
 	}
-	var external, cloudSQL bool
-	var targetPort string
+	var external bool
+	var tcpGrants int
 	for _, policy := range list.Items {
 		host := policy.Labels["host"]
 		if len(policy.Spec.Rules) != 1 {
@@ -148,19 +283,19 @@ func assertLegacyAndTCPPolicies(t *testing.T, c client.Client, wantTargetPort st
 			external = policy.Labels["host-type"] == "external" && len(rule.To) == 1 &&
 				slices.Equal(rule.To[0].Operation.Paths, []string{"/api"})
 		case host == (datanavnov1.CloudSQLInstance{IP: "192.0.2.10"}).Host():
-			cloudSQL = len(rule.When) == 1 && rule.When[0].Key == "connection.sni" &&
-				slices.Equal(rule.When[0].Values, []string{host})
+			t.Fatal("created a legacy Cloud SQL policy")
 		case host == "unknown-internal.example.com":
 			t.Fatal("created a policy for an unmapped legacy internal host")
 		case policy.Labels["host-type"] == "external-tls":
-			if len(rule.To) == 1 && len(rule.To[0].Operation.Ports) == 1 {
-				targetPort = rule.To[0].Operation.Ports[0]
+			if len(rule.To) != 1 || !slices.Equal(rule.To[0].Operation.Ports, []string{"10443"}) {
+				t.Fatalf("policy not bound to the shared gateway target port: %v", rule)
 			}
+			tcpGrants++
 		}
 	}
-	if !external || !cloudSQL || targetPort != wantTargetPort {
-		t.Fatalf("unexpected policies: preserved legacy external=%v cloudSQL=%v, native TCP target port=%q, want %q",
-			external, cloudSQL, targetPort, wantTargetPort)
+	if !external || tcpGrants != wantTCPGrants {
+		t.Fatalf("unexpected policies: preserved legacy external=%v, shared TCP grants=%d, want %d",
+			external, tcpGrants, wantTCPGrants)
 	}
 }
 

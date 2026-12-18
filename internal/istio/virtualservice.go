@@ -3,7 +3,6 @@ package istio
 import (
 	"context"
 
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
 	"github.com/navikt/union-operator/internal/allowlist"
 	istionetworkingmodels "istio.io/api/networking/v1beta1"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
@@ -75,65 +74,6 @@ func newVirtualServiceForExternalHost(host *allowlist.Host) *istionetworking.Vir
 								Host: host.Host,
 								Port: &istionetworkingmodels.PortSelector{
 									Number: 443,
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-}
-
-func newVirtualServiceForCloudSQLHost(cloudSQL datanavnov1.CloudSQLInstance) *istionetworking.VirtualService {
-	return &istionetworking.VirtualService{
-		ObjectMeta: v1.ObjectMeta{
-			Name:      cloudSQL.Name(),
-			Namespace: EgressNamespace,
-			Labels: map[string]string{
-				"host":         cloudSQL.Host(),
-				managedByLabel: managedByValue,
-			},
-		},
-		Spec: istionetworkingmodels.VirtualService{
-			Hosts: []string{cloudSQL.Host()},
-			Gateways: []string{
-				meshGatewayName,
-				cloudSQLGatewayName,
-			},
-			Tcp: []*istionetworkingmodels.TCPRoute{
-				{
-					Match: []*istionetworkingmodels.L4MatchAttributes{
-						{
-							Gateways: []string{meshGatewayName},
-							Port:     3307,
-						},
-					},
-					Route: []*istionetworkingmodels.RouteDestination{
-						{
-							Destination: &istionetworkingmodels.Destination{
-								Host: cloudSQLGatewayHost,
-								Port: &istionetworkingmodels.PortSelector{
-									Number: 3307,
-								},
-								Subset: cloudSQL.Name(),
-							},
-						},
-					},
-				},
-				{
-					Match: []*istionetworkingmodels.L4MatchAttributes{
-						{
-							Gateways: []string{cloudSQLGatewayName},
-							Port:     3307,
-						},
-					},
-					Route: []*istionetworkingmodels.RouteDestination{
-						{
-							Destination: &istionetworkingmodels.Destination{
-								Host: cloudSQL.Host(),
-								Port: &istionetworkingmodels.PortSelector{
-									Number: 3307,
 								},
 							},
 						},
