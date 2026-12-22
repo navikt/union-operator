@@ -31,10 +31,15 @@ const longTestHost = "tenant-with-a-deliberately-long-identifier.environment.api
 
 func TestExternalTLSPolicyIdentifiesCallerAndRecordsDestination(t *testing.T) {
 	sa := testServiceAccount()
+	caller := sa.Namespace() + "-" + sa.Name + "-"
 	other := sa
 	other.Name = "other"
 	longAccount := sa
 	longAccount.Name = strings.Repeat("a", 48) + "-" + strings.Repeat("b", 14)
+	longCaller := longAccount
+	env := *longCaller.UnionEnv
+	env.Project = strings.Repeat("p", 24) + "-long-project"
+	longCaller.UnionEnv = &env
 	names := make(map[string]bool)
 	for _, tc := range []struct {
 		account     uniontypes.ServiceAccount
@@ -318,6 +323,9 @@ func TestSharedExternalListenerKeepsRoutesSeparateBySNI(t *testing.T) {
 			gateway = obj
 		case *istionetworking.DestinationRule:
 			if obj.Spec.Host == externalGatewayHost {
+				if obj.Name != "external-tls-tcp-to-gateway" {
+					t.Fatalf("unexpected shared TCP/TLS DestinationRule name: %q", obj.Name)
+				}
 				for _, subset := range obj.Spec.Subsets {
 					subsets[subset.TrafficPolicy.PortLevelSettings[0].Tls.Sni] = subset.Name
 				}
@@ -354,6 +362,7 @@ func TestSharedExternalListenerKeepsRoutesSeparateBySNI(t *testing.T) {
 		t.Fatalf("expected three independent SNI routes: routes=%v missing=%v", routes, expected)
 	}
 	assertSharedServerNames(t, gateway, routes, subsets, meshSubsets)
+	assertUpstreamDestinationRuleNames(t, objects, "tls-example-com-from-gateway-", "tcp-192-0-2-10-from-gateway-")
 }
 
 func assertSharedServerNames(t *testing.T, gateway *istionetworking.Gateway, routes map[string]uint32, subsets map[string]string, meshSubsets map[string]bool) {
@@ -510,9 +519,30 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 		"tcp-192-0-2-10-mesh-", "tcp-192-0-2-10-3307-gateway-",
 		"tcp-2001-db8--10-mesh-", "tcp-2001-db8--10-3307-gateway-",
 	})
+	assertUpstreamDestinationRuleNames(t, objects, "tcp-192-0-2-10-from-gateway-", "tcp-2001-db8--10-from-gateway-")
 	service.Spec.Ports = nil
 	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
 		t.Fatalf("an IP route must not use an unconfigured gateway port: %v, %v", objects, err)
+	}
+}
+
+func assertUpstreamDestinationRuleNames(t *testing.T, objects []client.Object, prefixes ...string) {
+	t.Helper()
+	var names []string
+	for _, obj := range objects {
+		if rule, ok := obj.(*istionetworking.DestinationRule); ok && rule.Spec.Host != externalGatewayHost {
+			names = append(names, rule.Name)
+		}
+	}
+	if len(names) != len(prefixes) {
+		t.Fatalf("unexpected upstream DestinationRule names: %v", names)
+	}
+	for _, prefix := range prefixes {
+		if !slices.ContainsFunc(names, func(name string) bool {
+			return strings.HasPrefix(name, prefix) && len(name) == len(prefix)+16 && len(validation.IsDNS1123Label(name)) == 0
+		}) {
+			t.Errorf("expected a DNS-safe DestinationRule name with prefix %q and a short ID, got %v", prefix, names)
+		}
 	}
 }
 

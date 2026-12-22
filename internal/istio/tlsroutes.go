@@ -100,7 +100,7 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 		Spec:       networking.Gateway{Selector: externalTLSGatewaySelector()},
 	}
 	toGateway := &istionetworking.DestinationRule{
-		ObjectMeta: externalTLSMetadata(externalTLSGatewayName),
+		ObjectMeta: externalTLSMetadata("external-tls-tcp-to-gateway"),
 		Spec:       networking.DestinationRule{Host: externalGatewayHost},
 	}
 	bundle := []client.Object{gateway, toGateway}
@@ -136,6 +136,7 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 				TrafficPolicy: &networking.TrafficPolicy{Tls: &networking.ClientTLSSettings{Mode: networking.ClientTLSSettings_DISABLE}},
 			},
 		}
+		fromGateway.Name = destination.readableName(ip, "from-gateway")
 		for _, port := range slices.Sorted(maps.Keys(portsByHost[host])) {
 			key := tlsRouteKey{host: host, port: port}
 			addExternalTLSRoute(key, key.readableName(ip, ""), subnet, gateway, toGateway, entry, virtual)
