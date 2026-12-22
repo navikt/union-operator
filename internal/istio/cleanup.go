@@ -202,8 +202,9 @@ func (r *Reconciler) cleanupOwnedServiceAccountAuthzPolicies(
 			}
 		}
 		if _, ok := owned[saName]; !ok {
-			logf.FromContext(ctx).V(1).Info("Skipped AuthorizationPolicy without a ServiceAccount owned by this UTSA",
-				"name", ap.Name, "serviceAccount", saName, "project", env.Project, "domain", env.Domain)
+			logf.FromContext(ctx).V(1).Info("Left AuthorizationPolicy unchanged: no matching ServiceAccount owned by this UTSA",
+				"serviceAccount", saName, "utsa", env.UTSAOwnerReference.Name, "project", env.Project, "domain", env.Domain,
+				"authorizationPolicy", ap.Name)
 			continue
 		}
 		if err := r.Delete(ctx, ap, client.Preconditions{
