@@ -98,6 +98,27 @@ func TestCompatibilityAdmissionProtectsStoredRoutingHints(t *testing.T) {
 	})
 }
 
+func TestAdmissionRequiresProtocolForExternalHostnames(t *testing.T) {
+	handler := &compatibilityAdmission{
+		hosts: uniontypes.OnpremHostMap{"managed.example.com": {Protocol: "TCP"}},
+	}
+	obj := &alpha2.UnionTeamServiceAccounts{Spec: alpha2.UnionTeamServiceAccountsSpec{
+		ServiceAccounts: []alpha2.UnionServiceAccount{{Name: "worker", Allowlist: []alpha2.Host{
+			{Host: "managed.example.com"},
+			{Host: "slack.com"},
+		}}},
+	}}
+	defaultCompatibility(t, handler, nil, obj)
+	if _, err := handler.ValidateCreate(t.Context(), obj); err == nil || !strings.Contains(err.Error(), `external hostname "slack.com" requires an explicit protocol`) {
+		t.Fatalf("expected a missing protocol error, got %v", err)
+	}
+	obj.Spec.ServiceAccounts[0].Allowlist[1].Protocol = "http"
+	defaultCompatibility(t, handler, nil, obj)
+	if _, err := handler.ValidateCreate(t.Context(), obj); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestAdmissionRejectsManagedHostProtocolButAllowsFinalizerUpdates(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := alpha2.AddToScheme(scheme); err != nil {

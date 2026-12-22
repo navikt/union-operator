@@ -91,7 +91,21 @@ func (a *compatibilityAdmission) validate(old, next *alpha2.UnionTeamServiceAcco
 		return nil
 	}
 	_, err := adapter.FromV1Alpha2(next, "", a.hosts)
-	return err
+	if err != nil {
+		return err
+	}
+	_, native, err := alpha1.SplitAllowlist(next)
+	if err != nil {
+		return err
+	}
+	for i, hosts := range native {
+		for _, host := range hosts {
+			if _, internal := a.hosts[host.Host]; host.Host != "" && !internal && host.Protocol == "" {
+				return fmt.Errorf("service account %q: external hostname %q requires an explicit protocol (http or tcp)", next.Spec.ServiceAccounts[i].Name, host.Host)
+			}
+		}
+	}
+	return nil
 }
 
 func (*compatibilityAdmission) ValidateDelete(_ context.Context, _ *alpha2.UnionTeamServiceAccounts) (admission.Warnings, error) {
