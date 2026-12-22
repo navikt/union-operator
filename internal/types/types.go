@@ -4,9 +4,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"os"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	"go.yaml.in/yaml/v2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -59,8 +61,27 @@ type UTSAOwnerReference struct {
 }
 
 type ServiceAccount struct {
-	datanavnov1.UnionServiceAccount
+	allowlist.ServiceAccount
+	CloudSQL        []datanavnov1.CloudSQLInstance
+	TLSDestinations []TLSDestination
+	TCPDestinations []TCPDestination
 	*UnionEnv
+}
+
+type TLSDestination struct {
+	Host  string
+	Ports []int32
+}
+
+type TCPDestination struct {
+	IP    netip.Addr
+	Ports []int32
+}
+
+type TeamServiceAccounts struct {
+	metav1.ObjectMeta
+	*UnionEnv
+	ServiceAccounts []ServiceAccount
 }
 
 func (s *ServiceAccount) AKImagePullSecretName() string {
@@ -73,6 +94,18 @@ type UnionEnv struct {
 	Domain             string
 	Environment        string
 	GCPProjectName     string
+}
+
+func (u *UnionEnv) OwnerUID() types.UID {
+	if u == nil || u.UTSAOwnerReference == nil {
+		return ""
+	}
+	return u.UTSAOwnerReference.UID
+}
+
+func (u *UnionEnv) Owns(obj metav1.Object) bool {
+	owner := metav1.GetControllerOf(obj)
+	return u.OwnerUID() != "" && owner != nil && owner.UID == u.OwnerUID() && owner.Kind == UTSAKind
 }
 
 func (s *UnionEnv) OwnerReferences() []metav1.OwnerReference {
@@ -92,15 +125,15 @@ func (u *UnionEnv) Namespace() string {
 	return fmt.Sprintf("%s-%s", u.Project, u.Domain)
 }
 
-func (u *UnionEnv) ServiceAccount(sa datanavnov1.UnionServiceAccount) ServiceAccount {
+func (u *UnionEnv) ServiceAccount(sa allowlist.ServiceAccount) ServiceAccount {
 	return ServiceAccount{
-		UnionServiceAccount: sa,
-		UnionEnv:            u,
+		ServiceAccount: sa,
+		UnionEnv:       u,
 	}
 }
 
 func (u *UnionEnv) ServiceAccountByName(name string) ServiceAccount {
-	return u.ServiceAccount(datanavnov1.UnionServiceAccount{Name: name})
+	return u.ServiceAccount(allowlist.ServiceAccount{Name: name})
 }
 
 func (u *UnionEnv) UnionDataBucket() string {

@@ -1,0 +1,50 @@
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: union-operator-webhook-bootstrap
+  namespace: union-operator-system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: union-operator-webhook-ca
+  namespace: union-operator-system
+spec:
+  isCA: true
+  commonName: union-operator-webhook-ca
+  duration: 43800h
+  secretName: union-operator-webhook-ca
+  usages:
+    - cert sign
+    - crl sign
+  issuerRef:
+    name: union-operator-webhook-bootstrap
+    kind: Issuer
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: union-operator-webhook-ca
+  namespace: union-operator-system
+spec:
+  ca:
+    secretName: union-operator-webhook-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: union-operator-webhook-serving-cert
+  namespace: union-operator-system
+spec:
+  dnsNames:
+    - union-operator-webhook-service.union-operator-system.svc
+  secretName: union-operator-webhook-serving-cert
+  privateKey:
+    rotationPolicy: Always
+  usages:
+    - server auth
+  issuerRef:
+    name: union-operator-webhook-ca
+    kind: Issuer

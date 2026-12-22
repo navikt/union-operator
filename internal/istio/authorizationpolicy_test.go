@@ -1,36 +1,67 @@
 package istio
 
 import (
+	"context"
 	"testing"
 
-	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	istiosecuritymodels "istio.io/api/security/v1beta1"
+	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
 )
 
 const testHostVG = "vg.no"
+const testSNICondition = "connection.sni"
+
+func TestEnsureAuthorizationPoliciesReusesExistingLabels(t *testing.T) {
+	sa := testServiceAccount()
+	sa.UTSAOwnerReference = nil
+	sa.ExternalAllowlist = []allowlist.Host{{Host: testHostVG}}
+	policy, err := newAuthorizationPolicy(sa, &authPolicyData{Host: testHostVG, HostName: testHostVG},
+		testHostVG, httpsProtocol, hostTypeLabelExternal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := Reconciler{Client: hostTestClient(t, policy)}
+	if err := r.EnsureAuthorizationPolicies(context.Background(), []uniontypes.ServiceAccount{sa}); err != nil {
+		t.Fatal(err)
+	}
+	policies := &istiosecurity.AuthorizationPolicyList{}
+	if err := r.List(context.Background(), policies, inEgressNamespace()); err != nil {
+		t.Fatal(err)
+	}
+	if len(policies.Items) != 1 {
+		t.Fatalf("expected existing policy to be reused, got %d policies", len(policies.Items))
+	}
+}
 
 func testServiceAccount() uniontypes.ServiceAccount {
 	return uniontypes.ServiceAccount{
-		UnionServiceAccount: datanavnov1.UnionServiceAccount{Name: "my-sa"},
+		ServiceAccount: allowlist.ServiceAccount{Name: "my-sa"},
 		UnionEnv: &uniontypes.UnionEnv{
 			Project: "my-project",
 			Domain:  "development",
+			UTSAOwnerReference: &uniontypes.UTSAOwnerReference{
+				APIVersion: "data.nav.no/v1alpha1",
+				Kind:       uniontypes.UTSAKind,
+				Name:       "test-utsa",
+				UID:        "test-utsa-uid",
+			},
 		},
 	}
 }
 
 func TestNewAuthorizationPolicyHTTPS(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: testHostVG}
+	host := &allowlist.Host{Host: testHostVG}
 
 	ap, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host}, host.Host, "HTTPS", hostTypeLabelExternal)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if ap.Name != "my-project-development-my-sa-vg-no-fba39" {
-		t.Errorf("expected name %q, got %q", "my-project-development-my-sa-vg-no-fba39", ap.Name)
+	if ap.Name != "my-project-development-my-sa-vg-no-25d28" {
+		t.Errorf("expected name %q, got %q", "my-project-development-my-sa-vg-no-25d28", ap.Name)
 	}
 	if ap.Namespace != EgressNamespace {
 		t.Errorf("expected namespace %q, got %q", EgressNamespace, ap.Namespace)
@@ -84,7 +115,7 @@ func TestNewAuthorizationPolicyHTTPS(t *testing.T) {
 
 func TestNewAuthorizationPolicyHTTPSWithPaths(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: "example.com", Paths: []string{"/api", "/v2"}}
+	host := &allowlist.Host{Host: "example.com", Paths: []string{"/api", "/v2"}}
 
 	ap, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host, Paths: host.Paths}, host.Host, "HTTPS", hostTypeLabelExternal)
 	if err != nil {
@@ -103,7 +134,7 @@ func TestNewAuthorizationPolicyHTTPSWithPaths(t *testing.T) {
 
 func TestNewAuthorizationPolicyTCP(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: "a01dbfl039.adeo.no"}
+	host := &allowlist.Host{Host: "a01dbfl039.adeo.no"}
 
 	ap, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host}, host.Host, "TCP", hostTypeLabelInternal)
 	if err != nil {
@@ -119,7 +150,7 @@ func TestNewAuthorizationPolicyTCP(t *testing.T) {
 	if len(rule.When) != 1 {
 		t.Fatalf("expected 1 When condition, got %d", len(rule.When))
 	}
-	if rule.When[0].Key != "connection.sni" {
+	if rule.When[0].Key != testSNICondition {
 		t.Errorf("expected When[0].Key=connection.sni, got %q", rule.When[0].Key)
 	}
 	if len(rule.When[0].Values) != 1 || rule.When[0].Values[0] != host.Host {
@@ -131,7 +162,7 @@ func TestNewAuthorizationPolicyTCP(t *testing.T) {
 // matching is case-insensitive, since the switch uses strings.ToUpper.
 func TestNewAuthorizationPolicyProtocolCaseInsensitive(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: testHostVG}
+	host := &allowlist.Host{Host: testHostVG}
 
 	for _, proto := range []string{"https", "Https", "HTTPS"} {
 		_, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host}, host.Host, proto, hostTypeLabelExternal)
@@ -143,7 +174,7 @@ func TestNewAuthorizationPolicyProtocolCaseInsensitive(t *testing.T) {
 
 func TestNewAuthorizationPolicyUnknownProtocolReturnsError(t *testing.T) {
 	sa := testServiceAccount()
-	host := &datanavnov1.Host{Host: "example.com"}
+	host := &allowlist.Host{Host: "example.com"}
 
 	_, err := newAuthorizationPolicy(sa, &authPolicyData{Host: host.Host, HostName: host.Host}, host.Host, "UDP", hostTypeLabelExternal)
 	if err == nil {
@@ -156,7 +187,7 @@ func TestNewAuthorizationPolicyUnknownProtocolReturnsError(t *testing.T) {
 // This is how the reconciler calls the function for on-prem VIPs.
 func TestNewAuthorizationPolicyVIPHost(t *testing.T) {
 	sa := testServiceAccount()
-	vipHost := &datanavnov1.Host{Host: "10.53.20.91"}
+	vipHost := &allowlist.Host{Host: "10.53.20.91"}
 	realHostname := "a01dbfl039.adeo.no"
 
 	ap, err := newAuthorizationPolicy(sa, &authPolicyData{Host: vipHost.Host, HostName: vipHost.Host}, realHostname, "TCP", hostTypeLabelInternal)
@@ -175,5 +206,14 @@ func TestNewAuthorizationPolicyVIPHost(t *testing.T) {
 	rule := ap.Spec.Rules[0]
 	if len(rule.When) != 1 || rule.When[0].Values[0] != "10.53.20.91" {
 		t.Errorf("expected SNI=10.53.20.91, got %v", rule.When)
+	}
+}
+
+func TestAuthorizationPolicyNameDiffersForHostsWithSameDashedForm(t *testing.T) {
+	sa := testServiceAccount()
+	a := (&authPolicyData{HostName: "my-app.example.com"}).Name(sa)
+	b := (&authPolicyData{HostName: "my.app-example.com"}).Name(sa)
+	if a == b {
+		t.Fatalf("both hosts got policy name %q", a)
 	}
 }

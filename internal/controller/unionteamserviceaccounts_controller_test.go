@@ -37,7 +37,7 @@ import (
 // external calls, making it safe to use in unit and integration tests.
 type noOpPersister struct{}
 
-func (noOpPersister) PersistAllowlist(_ context.Context, _ *datanavnov1.UnionTeamServiceAccounts) error {
+func (noOpPersister) PersistAllowlist(_ context.Context, _ *uniontypes.TeamServiceAccounts) error {
 	return nil
 }
 
@@ -130,7 +130,6 @@ var _ = Describe("UnionTeamServiceAccounts Controller", func() {
 			By("Reconciling the created resource")
 			controllerReconciler := &UnionTeamServiceAccountsReconciler{
 				Client:      k8sClient,
-				Scheme:      k8sClient.Scheme(),
 				UnionConfig: &uniontypes.UnionDataplaneConfig{},
 				Persister:   noOpPersister{},
 			}
@@ -139,8 +138,16 @@ var _ = Describe("UnionTeamServiceAccounts Controller", func() {
 				NamespacedName: typeNamespacedName,
 			})
 			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
+			account := &corev1.ServiceAccount{}
+			Expect(k8sClient.Get(ctx, types.NamespacedName{
+				Name: "test-sa", Namespace: "test-project-test-domain",
+			}, account)).To(Succeed())
+			Expect(account.OwnerReferences).To(HaveLen(1))
+			Expect(account.OwnerReferences[0].APIVersion).To(Equal("data.nav.no/v1alpha1"))
+			Expect(account.OwnerReferences[0].Kind).To(Equal("UnionTeamServiceAccounts"))
+			Expect(account.OwnerReferences[0].Name).To(Equal(resourceName))
+			Expect(k8sClient.Get(ctx, typeNamespacedName, unionteamserviceaccounts)).To(Succeed())
+			Expect(account.OwnerReferences[0].UID).To(Equal(unionteamserviceaccounts.UID))
 		})
 	})
 })

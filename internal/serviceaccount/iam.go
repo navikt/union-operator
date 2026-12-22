@@ -115,10 +115,6 @@ func (r *Reconciler) createIAMPolicyMember(
 			setUnionMetadata(member, unionEnv, map[string]string{})
 			err = r.Create(ctx, member)
 			if err != nil {
-				if apierrors.IsAlreadyExists(err) {
-					log.V(1).Info("IAMPolicyMember already exists (stale cache)", "name", opts.Name)
-					return nil
-				}
 				log.Error(err, "Failed to create IAM policy member", "name", opts.Name)
 				return err
 			}
@@ -126,15 +122,30 @@ func (r *Reconciler) createIAMPolicyMember(
 			log.Error(err, "Failed to get IAM policy member", "name", opts.Name)
 			return err
 		}
+		return nil
 	}
-	return nil
+	if err := checkOwnership(existing, unionEnv, "IAMPolicyMember"); err != nil {
+		return err
+	}
+	owner := metav1.GetControllerOf(existing)
+	if owner.APIVersion == unionEnv.UTSAOwnerReference.APIVersion {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(existing.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	for i := range existing.OwnerReferences {
+		if existing.OwnerReferences[i].UID == owner.UID {
+			existing.OwnerReferences[i].APIVersion = unionEnv.UTSAOwnerReference.APIVersion
+		}
+	}
+	return r.Patch(ctx, existing, patch)
 }
 
 func (r *Reconciler) reconcileServiceAccountForDomain(ctx context.Context, sa uniontypes.ServiceAccount) error {
-	if err := r.reconcileIAMServiceAccount(ctx, sa); err != nil {
+	// Kubernetes name uniqueness reserves the account before any IAM side effects.
+	if err := r.reconcileServiceAccount(ctx, sa); err != nil {
 		return err
 	}
-	return r.reconcileServiceAccount(ctx, sa)
+	return r.reconcileIAMServiceAccount(ctx, sa)
 }
 
 func (r *Reconciler) reconcileIAMServiceAccount(ctx context.Context, sa uniontypes.ServiceAccount) error {
@@ -159,12 +170,6 @@ func (r *Reconciler) reconcileIAMServiceAccount(ctx context.Context, sa uniontyp
 		})
 		iamServiceAccount.Spec.DisplayName = sa.GoogleServiceAccountDisplayName()
 		if err := r.Create(ctx, iamServiceAccount); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				// Stale cache: the object exists but the informer hasn't observed it yet.
-				// It will be picked up on the next reconcile.
-				log.V(1).Info("IAMServiceAccount already exists (stale cache), will reconcile on next pass", "name", sa.GoogleServiceAccountName())
-				return nil
-			}
 			log.Error(err, "Failed to create IAMServiceAccount", "name", sa.GoogleServiceAccountName())
 			return err
 		}
@@ -172,8 +177,12 @@ func (r *Reconciler) reconcileIAMServiceAccount(ctx context.Context, sa uniontyp
 		return nil
 	}
 
+	if err := checkOwnership(iamServiceAccount, sa.UnionEnv, "IAMServiceAccount"); err != nil {
+		return err
+	}
+
 	// Patch labels/annotations on existing IAMServiceAccount (avoids touching immutable spec fields).
-	patch := client.MergeFrom(iamServiceAccount.DeepCopy())
+	patch := client.MergeFromWithOptions(iamServiceAccount.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	setUnionMetadata(iamServiceAccount, sa.UnionEnv, map[string]string{
 		"cnrm.cloud.google.com/project-id": sa.GCPProjectName,
 	})
@@ -200,6 +209,14 @@ func (r *Reconciler) reconcileServiceAccount(ctx context.Context, sa uniontypes.
 	}
 
 	result, err := controllerutil.CreateOrUpdate(ctx, r.Client, k8sSa, func() error {
+		if k8sSa.ResourceVersion != "" {
+			if err := checkOwnership(k8sSa, sa.UnionEnv, "ServiceAccount"); err != nil {
+				return err
+			}
+			if !k8sSa.DeletionTimestamp.IsZero() {
+				return fmt.Errorf("ServiceAccount %s/%s is being deleted", k8sSa.Namespace, k8sSa.Name)
+			}
+		}
 		setUnionMetadata(k8sSa, sa.UnionEnv, map[string]string{
 			"iam.gke.io/gcp-service-account": sa.GoogleServiceAccountEmail(),
 		})

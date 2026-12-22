@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: union-operator-webhook-service
+  namespace: union-operator-system
+spec:
+  selector:
+    control-plane: controller-manager
+    app.kubernetes.io/name: union-operator
+  ports:
+    - name: https
+      port: 443
+      targetPort: webhook-server

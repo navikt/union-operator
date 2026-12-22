@@ -18,15 +18,26 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	datanavnov1 "github.com/navikt/union-operator/api/v1alpha1"
+	datanavnov2 "github.com/navikt/union-operator/api/v1alpha2"
+	"github.com/navikt/union-operator/internal/adapter"
 	"github.com/navikt/union-operator/internal/istio"
 	"github.com/navikt/union-operator/internal/persist"
 	"github.com/navikt/union-operator/internal/serviceaccount"
@@ -40,7 +51,8 @@ const (
 // UnionTeamServiceAccountsReconciler reconciles a UnionTeamServiceAccounts object
 type UnionTeamServiceAccountsReconciler struct {
 	client.Client
-	Scheme      *runtime.Scheme
+	APIReader   client.Reader
+	UseV1Alpha2 bool
 	OnpremHosts uniontypes.OnpremHostMap
 	UnionConfig *uniontypes.UnionDataplaneConfig
 	Persister   persist.AllowlistPersister
@@ -50,11 +62,13 @@ type UnionTeamServiceAccountsReconciler struct {
 // +kubebuilder:rbac:groups=data.nav.no,resources=unionteamserviceaccounts/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=data.nav.no,resources=unionteamserviceaccounts/finalizers,verbs=update
 // +kubebuilder:rbac:groups=core,resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch
 // +kubebuilder:rbac:groups=iam.cnrm.cloud.google.com,resources=iamserviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=iam.cnrm.cloud.google.com,resources=iampolicymembers,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.istio.io,resources=sidecars,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.istio.io,resources=serviceentries,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=networking.istio.io,resources=virtualservices,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=networking.istio.io,resources=gateways;destinationrules,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=security.istio.io,resources=authorizationpolicies,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile moves the current state of the cluster closer to the desired state
@@ -69,14 +83,8 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 		OnpremHosts: r.OnpremHosts,
 	}
 
-	saReconciler := serviceaccount.Reconciler{
-		Client:                 r.Client,
-		FastRegistrationBucket: r.UnionConfig.FastRegistrationBucket,
-		DataBucket:             r.UnionConfig.DataBucket,
-	}
-
-	utsa := &datanavnov1.UnionTeamServiceAccounts{}
-	err := r.Get(ctx, req.NamespacedName, utsa)
+	utsa, conditions, adapt := r.watchedUTSA()
+	err := r.reader().Get(ctx, req.NamespacedName, utsa)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info("UnionTeamServiceAccounts resource not found, ignoring since object must be deleted")
@@ -86,44 +94,34 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 		return ctrl.Result{}, err
 	}
 
-	// The API server strips TypeMeta on Get responses, so utsa.APIVersion and
-	// utsa.Kind are always empty. Derive the GVK from the scheme instead.
-	gvks, _, err := r.Scheme.ObjectKinds(utsa)
-	if err != nil || len(gvks) == 0 {
-		log.Error(err, "Failed to determine GVK for UnionTeamServiceAccounts")
-		return ctrl.Result{}, err
-	}
-
-	unionEnv := &uniontypes.UnionEnv{
-		Project:        utsa.Spec.Project,
-		Domain:         utsa.Spec.Domain,
-		Environment:    r.UnionConfig.Environment,
-		GCPProjectName: r.UnionConfig.GCPProjectName,
-		UTSAOwnerReference: &uniontypes.UTSAOwnerReference{
-			APIVersion: gvks[0].GroupVersion().String(),
-			Kind:       gvks[0].Kind,
-			Name:       utsa.Name,
-			UID:        utsa.UID,
-		},
-	}
-
-	serviceAccounts := make([]uniontypes.ServiceAccount, 0, len(utsa.Spec.ServiceAccounts))
-	for _, sa := range utsa.Spec.ServiceAccounts {
-		serviceAccounts = append(serviceAccounts, unionEnv.ServiceAccount(sa))
-	}
-
 	// Handle deletion: clean up all cross-namespace resources before allowing CR removal.
-	if !utsa.DeletionTimestamp.IsZero() {
+	if !utsa.GetDeletionTimestamp().IsZero() {
 		if controllerutil.ContainsFinalizer(utsa, unionFinalizer) {
-			log.Info("Running finalizer cleanup", "project", utsa.Spec.Project, "domain", utsa.Spec.Domain)
+			var desired *uniontypes.TeamServiceAccounts
+			if alpha2, ok := utsa.(*datanavnov2.UnionTeamServiceAccounts); ok {
+				desired = adapter.V1Alpha2Identity(alpha2, r.UnionConfig.GCPProjectName)
+			} else {
+				desired, err = adapt()
+				if err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			if err := r.reconcileExternalTLS(ctx, desired); err != nil {
+				return ctrl.Result{}, err
+			}
+			log.Info("Running finalizer cleanup", "project", desired.Project, "domain", desired.Domain)
 
-			if err := istioReconciler.CleanupAllResources(ctx, utsa); err != nil {
+			if err := istioReconciler.CleanupAllResources(ctx, desired); err != nil {
 				log.Error(err, "Failed to run finalizer cleanup")
 				return ctrl.Result{}, err
 			}
+			saReconciler := serviceaccount.Reconciler{Client: r.Client}
+			if err := saReconciler.CleanupAllResources(ctx, desired.UnionEnv); err != nil {
+				log.Error(err, "Failed to clean up owned service account resources")
+				return ctrl.Result{}, err
+			}
 
-			controllerutil.RemoveFinalizer(utsa, unionFinalizer)
-			if err := r.Update(ctx, utsa); err != nil {
+			if err := r.patchFinalizer(ctx, utsa, false); err != nil {
 				log.Error(err, "Failed to remove finalizer")
 				return ctrl.Result{}, err
 			}
@@ -135,47 +133,227 @@ func (r *UnionTeamServiceAccountsReconciler) Reconcile(ctx context.Context, req 
 	// Add finalizer if not present.
 	if !controllerutil.ContainsFinalizer(utsa, unionFinalizer) {
 		log.Info("Adding finalizer")
-		controllerutil.AddFinalizer(utsa, unionFinalizer)
-		if err := r.Update(ctx, utsa); err != nil {
+		if err := r.patchFinalizer(ctx, utsa, true); err != nil {
 			log.Error(err, "Failed to add finalizer")
 			return ctrl.Result{}, err
 		}
 	}
 
-	// Normal reconciliation.
-	if err := r.Persister.PersistAllowlist(ctx, utsa); err != nil {
-		log.Error(err, "Failed to persist allow list")
-		return ctrl.Result{}, err
+	desired, err := adapt()
+	if err == nil {
+		desired.Environment = r.UnionConfig.Environment
+		err = r.reconcileDesiredState(ctx, desired)
 	}
-	if err := saReconciler.CreateOrUpdateServiceAccounts(ctx, unionEnv, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
+	if desired == nil {
+		desired = adapter.V1Alpha2Identity(utsa.(*datanavnov2.UnionTeamServiceAccounts), r.UnionConfig.GCPProjectName)
 	}
-	if err := saReconciler.CleanupRemovedServiceAccounts(ctx, unionEnv, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
+	err = errors.Join(err, r.reconcileExternalTLS(ctx, desired))
+	return ctrl.Result{}, errors.Join(err, r.updateOwnershipConflictStatus(ctx, utsa, conditions, err))
+}
+
+func (r *UnionTeamServiceAccountsReconciler) watchedUTSA() (client.Object, *[]metav1.Condition, func() (*uniontypes.TeamServiceAccounts, error)) {
+	if r.UseV1Alpha2 {
+		obj := &datanavnov2.UnionTeamServiceAccounts{}
+		return obj, &obj.Status.Conditions, func() (*uniontypes.TeamServiceAccounts, error) {
+			return adapter.FromV1Alpha2(obj, r.UnionConfig.GCPProjectName, r.OnpremHosts)
+		}
 	}
-	if err := istioReconciler.EnsureExternalHosts(ctx, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
+	obj := &datanavnov1.UnionTeamServiceAccounts{}
+	return obj, &obj.Status.Conditions, func() (*uniontypes.TeamServiceAccounts, error) {
+		return adapter.FromV1Alpha1(obj, r.UnionConfig.GCPProjectName), nil
 	}
-	if err := istioReconciler.EnsureCloudSQLHosts(ctx, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
+}
+
+func (r *UnionTeamServiceAccountsReconciler) patchFinalizer(ctx context.Context, obj client.Object, add bool) error {
+	patch := client.MergeFromWithOptions(obj.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+	if add {
+		controllerutil.AddFinalizer(obj, unionFinalizer)
+	} else {
+		controllerutil.RemoveFinalizer(obj, unionFinalizer)
 	}
-	if err := istioReconciler.EnsureAuthorizationPolicies(ctx, serviceAccounts); err != nil {
-		return ctrl.Result{}, err
+	return r.Patch(ctx, obj, patch)
+}
+
+func (r *UnionTeamServiceAccountsReconciler) updateOwnershipConflictStatus(
+	ctx context.Context,
+	utsa client.Object,
+	conditions *[]metav1.Condition,
+	reconcileErr error,
+) error {
+	var conflict *serviceaccount.OwnershipConflictError
+	hasConflict := errors.As(reconcileErr, &conflict)
+	var destinationErr *istio.ExternalTLSDestinationError
+	invalidDestination := errors.As(reconcileErr, &destinationErr)
+	if !hasConflict && !invalidDestination && (reconcileErr != nil || meta.FindStatusCondition(*conditions, "Degraded") == nil) {
+		return nil
 	}
-	if err := istioReconciler.CleanupRemovedServiceAccountAuthzPolicies(ctx, utsa); err != nil {
-		return ctrl.Result{}, err
+	condition := metav1.Condition{
+		Type: "Degraded", Status: metav1.ConditionFalse,
+		Reason: "Reconciled", Message: "Resource reconciliation completed",
+		ObservedGeneration: utsa.GetGeneration(),
 	}
-	if err := istioReconciler.CleanupUnusedHosts(ctx); err != nil {
-		return ctrl.Result{}, err
+	if hasConflict {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "ResourceOwnershipConflict"
+		condition.Message = conflict.Error()
+	} else if invalidDestination {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = "InvalidExternalTLSDestination"
+		condition.Message = destinationErr.Error()
+	}
+	patch := client.MergeFromWithOptions(utsa.DeepCopyObject().(client.Object), client.MergeFromWithOptimisticLock{})
+	if !meta.SetStatusCondition(conditions, condition) {
+		return nil
+	}
+	return r.Status().Patch(ctx, utsa, patch)
+}
+
+func (r *UnionTeamServiceAccountsReconciler) reconcileDesiredState(ctx context.Context, desired *uniontypes.TeamServiceAccounts) error {
+	log := logf.FromContext(ctx)
+	istioReconciler := istio.Reconciler{
+		Client:      r.Client,
+		OnpremHosts: r.OnpremHosts,
+	}
+	saReconciler := serviceaccount.Reconciler{
+		Client:                 r.Client,
+		FastRegistrationBucket: r.UnionConfig.FastRegistrationBucket,
+		DataBucket:             r.UnionConfig.DataBucket,
 	}
 
-	return ctrl.Result{}, nil
+	if err := r.Persister.PersistAllowlist(ctx, desired); err != nil {
+		log.Error(err, "Failed to persist allow list")
+		return err
+	}
+	// Removed accounts still carry the ownership needed to scope policy cleanup.
+	if err := istioReconciler.PruneServiceAccountAuthzPolicies(ctx, desired); err != nil {
+		return err
+	}
+	if err := saReconciler.CreateOrUpdateServiceAccounts(ctx, desired.UnionEnv, desired.ServiceAccounts); err != nil {
+		return err
+	}
+	if err := istioReconciler.EnsureExternalHosts(ctx, desired.ServiceAccounts); err != nil {
+		return err
+	}
+	if err := istioReconciler.EnsureAuthorizationPolicies(ctx, desired.ServiceAccounts); err != nil {
+		return err
+	}
+	teams, err := r.listDesiredStates(ctx)
+	if err != nil {
+		return err
+	}
+	return istioReconciler.CleanupUnusedHosts(ctx, teams)
+}
+
+func (r *UnionTeamServiceAccountsReconciler) listDesiredStates(ctx context.Context) ([]uniontypes.TeamServiceAccounts, error) {
+	if r.UseV1Alpha2 {
+		var utsas datanavnov2.UnionTeamServiceAccountsList
+		if err := r.reader().List(ctx, &utsas); err != nil {
+			return nil, err
+		}
+		teams := make([]uniontypes.TeamServiceAccounts, 0, len(utsas.Items))
+		for i := range utsas.Items {
+			item := &utsas.Items[i]
+			if !item.DeletionTimestamp.IsZero() {
+				continue
+			}
+			desired, err := adapter.FromV1Alpha2(item, r.UnionConfig.GCPProjectName, r.OnpremHosts)
+			if err != nil {
+				return nil, fmt.Errorf("read desired routes for %s: %w", client.ObjectKeyFromObject(item), err)
+			}
+			teams = append(teams, *desired)
+		}
+		return teams, nil
+	}
+	var utsas datanavnov1.UnionTeamServiceAccountsList
+	if err := r.List(ctx, &utsas); err != nil {
+		return nil, err
+	}
+	teams := make([]uniontypes.TeamServiceAccounts, 0, len(utsas.Items))
+	for _, item := range utsas.Items {
+		teams = append(teams, *adapter.FromV1Alpha1(&item, r.UnionConfig.GCPProjectName))
+	}
+	return teams, nil
+}
+
+func (r *UnionTeamServiceAccountsReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *UnionTeamServiceAccountsReconciler) reconcileExternalTLS(ctx context.Context, current *uniontypes.TeamServiceAccounts) error {
+	reconciler := istio.Reconciler{Client: r.Client}
+	items, err := r.listWatchedUTSAs(ctx)
+	if err != nil {
+		return err
+	}
+	var accounts []uniontypes.ServiceAccount
+	for _, item := range items {
+		if !item.GetDeletionTimestamp().IsZero() {
+			continue
+		}
+		var desired *uniontypes.TeamServiceAccounts
+		switch obj := item.(type) {
+		case *datanavnov1.UnionTeamServiceAccounts:
+			desired = adapter.FromV1Alpha1(obj, r.UnionConfig.GCPProjectName)
+		case *datanavnov2.UnionTeamServiceAccounts:
+			desired, err = adapter.V1Alpha2Routes(obj, r.UnionConfig.GCPProjectName, r.OnpremHosts)
+			if err != nil {
+				if desired == nil {
+					return fmt.Errorf("read desired routes for %s: %w", client.ObjectKeyFromObject(item), err)
+				}
+				logf.FromContext(ctx).Error(err, "Could not interpret external TLS destinations", "resource", client.ObjectKeyFromObject(item))
+			}
+		default:
+			return fmt.Errorf("unexpected UnionTeamServiceAccounts type %T", item)
+		}
+		accounts = append(accounts, desired.ServiceAccounts...)
+	}
+	return reconciler.ReconcileExternalTLS(ctx, r.reader(), accounts, current.OwnerUID())
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *UnionTeamServiceAccountsReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&datanavnov1.UnionTeamServiceAccounts{}).
-		Named("unionteamserviceaccounts").
-		Complete(r)
+	obj, _, _ := r.watchedUTSA()
+	controller := ctrl.NewControllerManagedBy(mgr).For(obj).Named("unionteamserviceaccounts")
+	controller.Owns(&corev1.ServiceAccount{})
+	controller.Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(r.externalGatewayRequests),
+		builder.WithPredicates(predicate.NewPredicateFuncs(func(obj client.Object) bool {
+			return obj.GetNamespace() == istio.EgressNamespace && obj.GetName() == istio.ExternalGatewayServiceName
+		})))
+	return controller.Complete(r)
+}
+
+func (r *UnionTeamServiceAccountsReconciler) externalGatewayRequests(ctx context.Context, _ client.Object) []reconcile.Request {
+	items, err := r.listWatchedUTSAs(ctx)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "Could not enqueue resources after external gateway Service changed")
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(items))
+	for _, item := range items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(item)})
+	}
+	return requests
+}
+
+func (r *UnionTeamServiceAccountsReconciler) listWatchedUTSAs(ctx context.Context) ([]client.Object, error) {
+	var list client.ObjectList = &datanavnov1.UnionTeamServiceAccountsList{}
+	if r.UseV1Alpha2 {
+		list = &datanavnov2.UnionTeamServiceAccountsList{}
+	}
+	if err := r.reader().List(ctx, list); err != nil {
+		return nil, err
+	}
+	var objects []client.Object
+	err := meta.EachListItem(list, func(item runtime.Object) error {
+		obj, ok := item.(client.Object)
+		if !ok {
+			return fmt.Errorf("unexpected UnionTeamServiceAccounts list item %T", item)
+		}
+		objects = append(objects, obj)
+		return nil
+	})
+	return objects, err
 }

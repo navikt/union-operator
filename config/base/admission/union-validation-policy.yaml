@@ -53,6 +53,7 @@ spec:
           - resources:
               kinds:
                 - data.nav.no/v1alpha1/UnionTeamServiceAccounts
+                - data.nav.no/v1alpha2/UnionTeamServiceAccounts
               operations:
                 - CREATE
                 - UPDATE
