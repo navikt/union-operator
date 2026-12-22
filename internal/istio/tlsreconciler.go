@@ -11,8 +11,6 @@ import (
 
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	"google.golang.org/protobuf/proto"
-	security "istio.io/api/security/v1beta1"
-	istiotype "istio.io/api/type/v1beta1"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -22,8 +20,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
-
-const externalTLSGuardName = externalTLSGatewayName + "-default-deny"
 
 type ExternalTLSDestinationError struct {
 	err error
@@ -155,27 +151,15 @@ func (r *Reconciler) syncExternalTLS(ctx context.Context, reader client.Reader, 
 			routes = append(routes, obj)
 		}
 	}
-	guard := &istiosecurity.AuthorizationPolicy{
-		ObjectMeta: externalTLSMetadata(externalTLSGuardName),
-		Spec: security.AuthorizationPolicy{
-			Action:   security.AuthorizationPolicy_ALLOW,
-			Selector: &istiotype.WorkloadSelector{MatchLabels: externalTLSGatewaySelector()},
-		},
-	}
-	// Keep the gateway closed while replacing policies or tearing down routes.
-	if len(routes) > 0 {
-		if err := r.ensureExternalTLSObject(ctx, reader, guard); err != nil {
-			return err
-		}
-	}
-	if err := r.pruneExternalTLS(ctx, reader, &istiosecurity.AuthorizationPolicyList{}, policies, externalTLSGuardName); err != nil {
+	// dataplattform-iac provides the default-deny policy for the egress gateway.
+	if err := r.pruneExternalTLS(ctx, reader, &istiosecurity.AuthorizationPolicyList{}, policies); err != nil {
 		return err
 	}
 	for _, list := range []client.ObjectList{
 		&istionetworking.GatewayList{}, &istionetworking.VirtualServiceList{},
 		&istionetworking.ServiceEntryList{}, &istionetworking.DestinationRuleList{},
 	} {
-		if err := r.pruneExternalTLS(ctx, reader, list, routes, ""); err != nil {
+		if err := r.pruneExternalTLS(ctx, reader, list, routes); err != nil {
 			return err
 		}
 	}
@@ -186,13 +170,10 @@ func (r *Reconciler) syncExternalTLS(ctx context.Context, reader client.Reader, 
 			}
 		}
 	}
-	if len(routes) == 0 {
-		return r.pruneExternalTLS(ctx, reader, &istiosecurity.AuthorizationPolicyList{}, nil, "")
-	}
 	return nil
 }
 
-func (r *Reconciler) pruneExternalTLS(ctx context.Context, reader client.Reader, list client.ObjectList, wanted []client.Object, keepName string) error {
+func (r *Reconciler) pruneExternalTLS(ctx context.Context, reader client.Reader, list client.ObjectList, wanted []client.Object) error {
 	if err := reader.List(ctx, list, inEgressNamespace(), client.MatchingLabels{
 		managedByLabel: managedByValue, externalTLSLabel: externalTLSValue,
 	}); err != nil {
@@ -215,7 +196,7 @@ func (r *Reconciler) pruneExternalTLS(ctx context.Context, reader client.Reader,
 		if !ok {
 			return fmt.Errorf("unexpected external TLS resource type %T", item)
 		}
-		if obj.GetName() == keepName || names[reflect.TypeOf(obj)][obj.GetName()] {
+		if names[reflect.TypeOf(obj)][obj.GetName()] {
 			continue
 		}
 		err := r.Delete(ctx, obj, client.Preconditions{UID: new(obj.GetUID()), ResourceVersion: new(obj.GetResourceVersion())})

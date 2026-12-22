@@ -147,20 +147,18 @@ func assertSharedCloudSQLRoute(t *testing.T, c client.Client, ip string) {
 		t.Fatalf("expected shared listener with outer mTLS: %v", server)
 	}
 	var policies istiosecurity.AuthorizationPolicyList
-	if err := c.List(ctx, &policies); err != nil || len(policies.Items) != 2 {
-		t.Fatalf("expected only default deny and a scoped Cloud SQL grant: %v, %v", policies.Items, err)
+	if err := c.List(ctx, &policies); err != nil || len(policies.Items) != 1 {
+		t.Fatalf("expected only a scoped Cloud SQL grant: %v, %v", policies.Items, err)
 	}
-	for i := range policies.Items {
-		rules := policies.Items[i].Spec.Rules
-		if len(rules) == 0 {
-			continue
-		}
-		rule := rules[0]
-		if !slices.Equal(rule.From[0].Source.Principals, []string{"cluster.local/ns/project-domain/sa/worker"}) ||
-			!slices.Equal(rule.To[0].Operation.Ports, []string{"10443"}) || rule.When[0].Key != "connection.sni" ||
-			!slices.Equal(rule.When[0].Values, server.Hosts) {
-			t.Fatalf("expected authorization bound to principal, targetPort and SNI: %v", rule)
-		}
+	rules := policies.Items[0].Spec.Rules
+	if len(rules) != 1 {
+		t.Fatalf("expected one scoped Cloud SQL rule: %v", rules)
+	}
+	rule := rules[0]
+	if !slices.Equal(rule.From[0].Source.Principals, []string{"cluster.local/ns/project-domain/sa/worker"}) ||
+		!slices.Equal(rule.To[0].Operation.Ports, []string{"10443"}) || rule.When[0].Key != "connection.sni" ||
+		!slices.Equal(rule.When[0].Values, server.Hosts) {
+		t.Fatalf("expected authorization bound to principal, targetPort and SNI: %v", rule)
 	}
 }
 

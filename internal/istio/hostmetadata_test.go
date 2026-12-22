@@ -11,6 +11,8 @@ import (
 	"github.com/navikt/union-operator/internal/allowlist"
 	uniontypes "github.com/navikt/union-operator/internal/types"
 	networking "istio.io/api/networking/v1beta1"
+	security "istio.io/api/security/v1beta1"
+	istiotype "istio.io/api/type/v1beta1"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
 	istiosecurity "istio.io/client-go/pkg/apis/security/v1beta1"
 	corev1 "k8s.io/api/core/v1"
@@ -79,7 +81,19 @@ func TestExternalTLSSharedRouteOnlyGrantsCurrentOwners(t *testing.T) {
 			Name: sa.Name, Namespace: sa.Namespace(), OwnerReferences: sa.OwnerReferences(),
 		}}
 	}
-	c := hostTestClient(t, service, account(first), account(second))
+	baseline := &istiosecurity.AuthorizationPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "deny-all-egress-gateway", Namespace: EgressNamespace},
+		Spec: security.AuthorizationPolicy{
+			Selector: &istiotype.WorkloadSelector{MatchLabels: map[string]string{"istio": "egressgateway"}},
+		},
+	}
+	oldGuard := &istiosecurity.AuthorizationPolicy{
+		ObjectMeta: externalTLSMetadata(externalTLSGatewayName + "-default-deny"),
+		Spec: security.AuthorizationPolicy{
+			Selector: &istiotype.WorkloadSelector{MatchLabels: externalTLSGatewaySelector()},
+		},
+	}
+	c := hostTestClient(t, service, account(first), account(second), baseline, oldGuard)
 	r := Reconciler{Client: c}
 	for _, step := range []struct {
 		accounts []uniontypes.ServiceAccount
@@ -92,16 +106,16 @@ func TestExternalTLSSharedRouteOnlyGrantsCurrentOwners(t *testing.T) {
 		if err := r.ReconcileExternalTLS(ctx, c, step.accounts, first.OwnerUID()); err != nil {
 			t.Fatal(err)
 		}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(baseline), &istiosecurity.AuthorizationPolicy{}); err != nil {
+			t.Fatalf("IaC default-deny policy must remain in place: %v", err)
+		}
 		var policies istiosecurity.AuthorizationPolicyList
 		if err := c.List(ctx, &policies); err != nil {
 			t.Fatal(err)
 		}
 		var granted []string
 		for _, policy := range policies.Items {
-			if policy.Name == externalTLSGuardName {
-				if len(policy.Spec.Rules) != 0 {
-					t.Fatal("guard policy must not grant access")
-				}
+			if policy.Name == baseline.Name {
 				continue
 			}
 			if policy.Labels["host"] != "tls.example.com" {
