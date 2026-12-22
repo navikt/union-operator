@@ -317,14 +317,10 @@ func newExternalTLSPolicy(sa uniontypes.ServiceAccount, key tlsRouteKey, destina
 	principal := fmt.Sprintf("cluster.local/ns/%s/sa/%s", sa.Namespace(), sa.Name)
 	hash := sha256.Sum256(fmt.Appendf(nil, "%s/%s", principal, key.name()))
 	id := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hash[:8]))
-	suffix := fmt.Sprintf("-%d-%s", key.port, id)
-	destination = destinationNameToken(destination)
-	account := fmt.Sprintf("%s-%s-%s", sa.Project, sa.Domain, sa.Name)
-	// Keep the port and hash intact and reserve room for the destination.
-	budget := 63 - len(suffix) - 1
-	account = strings.TrimRight(account[:min(len(account), budget-min(len(destination), 12))], "-")
-	destination = strings.TrimRight(destination[:min(len(destination), budget-len(account))], "-")
-	meta := externalTLSMetadata(account + "-" + destination + suffix)
+	account := strings.TrimRight(sa.Name[:min(len(sa.Name), 63-1-len(id))], "-")
+	meta := externalTLSMetadata(account + "-" + id)
+	meta.Annotations = map[string]string{"data.nav.no/destination": destination}
+	meta.Labels["data.nav.no/destination-port"] = fmt.Sprint(key.port)
 	meta.Labels["project"] = sa.Project
 	meta.Labels["domain"] = sa.Domain
 	meta.Labels["service-account"] = sa.Name

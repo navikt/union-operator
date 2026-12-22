@@ -2,6 +2,7 @@ package istio
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -28,11 +29,12 @@ import (
 
 const longTestHost = "tenant-with-a-deliberately-long-identifier.environment.api.example.com"
 
-func TestExternalTLSPolicyNamesIdentifyCallerAndDestination(t *testing.T) {
+func TestExternalTLSPolicyIdentifiesCallerAndRecordsDestination(t *testing.T) {
 	sa := testServiceAccount()
-	caller := sa.Project + "-" + sa.Domain + "-" + sa.Name
 	other := sa
 	other.Name = "other"
+	longAccount := sa
+	longAccount.Name = strings.Repeat("a", 48) + "-" + strings.Repeat("b", 14)
 	names := make(map[string]bool)
 	for _, tc := range []struct {
 		account     uniontypes.ServiceAccount
@@ -40,21 +42,48 @@ func TestExternalTLSPolicyNamesIdentifyCallerAndDestination(t *testing.T) {
 		destination string
 		prefix      string
 	}{
-		{sa, tlsRouteKey{"api.example.com", 443}, "api.example.com", caller + "-api-example-com-443-"},
-		{sa, tlsRouteKey{"api.example.com", 8443}, "api.example.com", caller + "-api-example-com-8443-"},
-		{other, tlsRouteKey{"api.example.com", 443}, "api.example.com", sa.Project + "-" + sa.Domain + "-other-api-example-com-443-"},
-		{sa, tlsRouteKey{"synthetic", 3307}, "::1:abcd", caller + "-1-abcd-3307-"},
-		{sa, tlsRouteKey{longTestHost, 443}, longTestHost, caller + "-tenant-"},
-		{sa, tlsRouteKey{longTestHost + ".other", 443}, longTestHost + ".other", caller + "-tenant-"},
+		{sa, tlsRouteKey{"api.example.com", 443}, "api.example.com", sa.Name + "-"},
+		{sa, tlsRouteKey{"api.example.com", 8443}, "api.example.com", sa.Name + "-"},
+		{other, tlsRouteKey{"api.example.com", 443}, "api.example.com", "other-"},
+		{sa, tlsRouteKey{"synthetic", 3307}, "::1:abcd", sa.Name + "-"},
+		{sa, tlsRouteKey{longTestHost, 443}, longTestHost, sa.Name + "-"},
+		{sa, tlsRouteKey{longTestHost + ".other", 443}, longTestHost + ".other", sa.Name + "-"},
+		{longAccount, tlsRouteKey{"api.example.com", 443}, "api.example.com", strings.Repeat("a", 48) + "-"},
 	} {
-		name := newExternalTLSPolicy(tc.account, tc.key, tc.destination, 10443).Name
+		policy := newExternalTLSPolicy(tc.account, tc.key, tc.destination, 10443)
+		name := policy.Name
 		if problems := validation.IsDNS1123Label(name); len(problems) != 0 {
 			t.Fatalf("invalid policy name %q: %v", name, problems)
 		}
-		if !strings.HasPrefix(name, tc.prefix) || names[name] {
-			t.Fatalf("expected a distinct policy name starting with %q, got %q", tc.prefix, name)
+		if !strings.HasPrefix(name, tc.prefix) || len(name) != len(tc.prefix)+13 || names[name] {
+			t.Fatalf("expected a distinct policy name with prefix %q and a short ID, got %q", tc.prefix, name)
 		}
 		names[name] = true
+		if policy.Annotations["data.nav.no/destination"] != tc.destination ||
+			policy.Labels["data.nav.no/destination-port"] != fmt.Sprint(tc.key.port) ||
+			policy.Labels["service-account"] != tc.account.Name {
+			t.Fatalf("unexpected policy metadata: labels %v, annotations %v", policy.Labels, policy.Annotations)
+		}
+	}
+}
+
+func TestExternalTLSPolicyUsesCurrentName(t *testing.T) {
+	ctx := t.Context()
+	sa := testServiceAccount()
+	desired := newExternalTLSPolicy(sa, tlsRouteKey{"api.example.com", 443}, "api.example.com", 10443)
+	shortName := client.ObjectKeyFromObject(desired)
+	old := desired.DeepCopy()
+	old.Name = "project-domain-worker-api-example-com-443-" + desired.Name[strings.LastIndexByte(desired.Name, '-')+1:]
+	c := hostTestClient(t, old)
+	r := Reconciler{Client: c}
+	if err := r.syncExternalTLS(ctx, c, []client.Object{desired}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, shortName, &istiosecurity.AuthorizationPolicy{}); err != nil {
+		t.Fatalf("grant must use the short name: %v", err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(old), &istiosecurity.AuthorizationPolicy{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("old name must not be reused or left behind: %v", err)
 	}
 }
 
