@@ -248,3 +248,23 @@ func TestInternalHostCleanupSkipsConflictingUTSA(t *testing.T) {
 		t.Fatalf("conflicting UTSA deleted the owner's policy: %v", err)
 	}
 }
+
+func TestRemoveExternalHostKeepsUnmanagedResources(t *testing.T) {
+	ctx := context.Background()
+	owned := newHTTPSServiceEntry(allowlist.Host{Host: testHostVG})
+	unmanaged := owned.DeepCopy()
+	unmanaged.Name += "-foreign-owner"
+	delete(unmanaged.Labels, managedByLabel)
+	r := Reconciler{Client: hostTestClient(t, owned, unmanaged)}
+
+	if err := r.removeExternalHost(ctx, testHostVG); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := r.Get(ctx, client.ObjectKeyFromObject(owned), &istionetworking.ServiceEntry{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("managed ServiceEntry was not deleted: %v", err)
+	}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(unmanaged), &istionetworking.ServiceEntry{}); err != nil {
+		t.Fatalf("unmanaged ServiceEntry was deleted: %v", err)
+	}
+}

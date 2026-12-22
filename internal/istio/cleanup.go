@@ -343,7 +343,7 @@ func (r *Reconciler) removeExternalHost(ctx context.Context, host string) error 
 }
 
 func (r *Reconciler) removeByHostLabel(ctx context.Context, host string, list client.ObjectList) error {
-	if err := r.List(ctx, list, inEgressNamespace(), matchingHostLabel(host)); err != nil {
+	if err := r.List(ctx, list, inEgressNamespace(), matchingHostLabel(host), client.MatchingLabels{managedByLabel: managedByValue}); err != nil {
 		return err
 	}
 
@@ -358,7 +358,7 @@ func (r *Reconciler) removeByHostLabel(ctx context.Context, host string, list cl
 			if obj.GetLabels()[externalTLSLabel] == externalTLSValue {
 				continue
 			}
-			if err := r.Delete(ctx, obj); err != nil {
+			if err := r.deleteRetiredResource(ctx, obj); err != nil {
 				errs = append(errs, err)
 			}
 		}
