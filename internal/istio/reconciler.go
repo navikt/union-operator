@@ -26,7 +26,7 @@ func (r *Reconciler) EnsureExternalHosts(ctx context.Context, serviceAccounts []
 				return err
 			}
 
-			vsExists, err := r.virtualServiceExists(ctx, host.Name())
+			vsExists, err := r.virtualServiceExists(ctx, host.Host)
 			if err != nil {
 				return err
 			}

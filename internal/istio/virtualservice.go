@@ -6,22 +6,24 @@ import (
 	"github.com/navikt/union-operator/internal/allowlist"
 	istionetworkingmodels "istio.io/api/networking/v1beta1"
 	istionetworking "istio.io/client-go/pkg/apis/networking/v1beta1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-func (r *Reconciler) virtualServiceExists(ctx context.Context, hostName string) (bool, error) {
-	vs := &istionetworking.VirtualService{}
-	err := r.Get(ctx, types.NamespacedName{Name: hostName, Namespace: EgressNamespace}, vs)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
-		}
+func (r *Reconciler) virtualServiceExists(ctx context.Context, host string) (bool, error) {
+	vsList := &istionetworking.VirtualServiceList{}
+	if err := r.List(ctx, vsList, inEgressNamespace(), client.MatchingLabels{
+		"host":         hostLabelValue(host),
+		managedByLabel: managedByValue,
+	}); err != nil {
 		return false, err
 	}
-
-	return true, nil
+	for _, vs := range vsList.Items {
+		if vs.Labels[externalTLSLabel] != externalTLSValue {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func newVirtualServiceForExternalHost(host *allowlist.Host) *istionetworking.VirtualService {

@@ -60,8 +60,8 @@ func TestNewAuthorizationPolicyHTTPS(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if ap.Name != "my-project-development-my-sa-vg-no-fba39" {
-		t.Errorf("expected name %q, got %q", "my-project-development-my-sa-vg-no-fba39", ap.Name)
+	if ap.Name != "my-project-development-my-sa-vg-no-25d28" {
+		t.Errorf("expected name %q, got %q", "my-project-development-my-sa-vg-no-25d28", ap.Name)
 	}
 	if ap.Namespace != EgressNamespace {
 		t.Errorf("expected namespace %q, got %q", EgressNamespace, ap.Namespace)
@@ -206,5 +206,14 @@ func TestNewAuthorizationPolicyVIPHost(t *testing.T) {
 	rule := ap.Spec.Rules[0]
 	if len(rule.When) != 1 || rule.When[0].Values[0] != "10.53.20.91" {
 		t.Errorf("expected SNI=10.53.20.91, got %v", rule.When)
+	}
+}
+
+func TestAuthorizationPolicyNameDiffersForHostsWithSameDashedForm(t *testing.T) {
+	sa := testServiceAccount()
+	a := (&authPolicyData{HostName: "my-app.example.com"}).Name(sa)
+	b := (&authPolicyData{HostName: "my.app-example.com"}).Name(sa)
+	if a == b {
+		t.Fatalf("both hosts got policy name %q", a)
 	}
 }

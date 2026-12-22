@@ -24,7 +24,7 @@ type authPolicyData struct {
 
 func (a *authPolicyData) Name(sa uniontypes.ServiceAccount) string {
 	name := fmt.Sprintf("%s-%s-%s-%s", sa.Project, sa.Domain, sa.Name, strings.ReplaceAll(a.HostName, ".", "-"))
-	hash := sha256.Sum256([]byte(name))
+	hash := sha256.Sum256([]byte(strings.Join([]string{sa.Project, sa.Domain, sa.Name, a.HostName}, "/")))
 
 	prefixLength := min(57, len(name))
 	return fmt.Sprintf("%s-%s", name[:prefixLength], hex.EncodeToString(hash[:])[:5])
