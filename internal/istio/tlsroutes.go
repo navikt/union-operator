@@ -106,7 +106,8 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 	bundle := []client.Object{gateway, toGateway}
 	for _, host := range slices.Sorted(maps.Keys(portsByHost)) {
 		destination := tlsRouteKey{host: host}
-		meta := externalTLSMetadata(destination.name())
+		ip := ipByHost[host]
+		meta := externalTLSMetadata(destination.readableName(ip, ""))
 		meta.Labels["host"] = hostLabelValue(host)
 		meta.Annotations = hostAnnotations(host, "")
 		entry := &istionetworking.ServiceEntry{
@@ -116,7 +117,6 @@ func BuildExternalTLSResources(accounts []uniontypes.ServiceAccount, gatewayServ
 				Resolution: networking.ServiceEntry_DNS,
 			},
 		}
-		ip := ipByHost[host]
 		var subnet string
 		if ip.IsValid() {
 			subnet = netip.PrefixFrom(ip, ip.BitLen()).String()

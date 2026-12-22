@@ -226,6 +226,7 @@ func TestV1Alpha2ExternalTLSRoutes(t *testing.T) {
 			if len(obj.Spec.Ports) != 2 || obj.Spec.Ports[0].Protocol != "TLS" || obj.Spec.Ports[1].Protocol != "TLS" {
 				t.Fatalf("expected TLS service ports: %v", &obj.Spec)
 			}
+			assertReadableServiceEntryName(t, obj.Name, "tls-tls-example-com-")
 		case *istiosecurity.AuthorizationPolicy:
 			if obj.Spec.GetSelector().GetMatchLabels()["app"] != externalGatewayName {
 				t.Fatalf("policy must be scoped to the external gateway: %v", &obj.Spec)
@@ -450,6 +451,7 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 		},
 	}
 	want := map[string]string{"192.0.2.10/32": "192.0.2.10", "2001:db8::10/128": "2001:db8::10"}
+	namePrefixes := map[string]string{"192.0.2.10": "tcp-192-0-2-10-", "2001:db8::10": "tcp-2001-db8--10-"}
 	desired, err := adapter.FromV1Alpha2(&alpha2.UnionTeamServiceAccounts{
 		Spec: alpha2.UnionTeamServiceAccountsSpec{
 			Project: "project", Domain: "dev",
@@ -482,6 +484,7 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 				len(spec.Ports) != 1 || spec.Ports[0].Protocol != "TCP" || spec.Resolution != networking.ServiceEntry_STATIC {
 				t.Fatalf("expected an exact static TCP endpoint: %v", spec)
 			}
+			assertReadableServiceEntryName(t, obj.Name, namePrefixes[spec.Endpoints[0].Address])
 			entries[spec.Hosts[0]] = spec.Addresses[0]
 		case *istionetworking.DestinationRule:
 			if obj.Spec.Host == externalGatewayHost {
@@ -523,6 +526,13 @@ func TestV1Alpha2IPRoutesMatchExactAddressAndPort(t *testing.T) {
 	service.Spec.Ports = nil
 	if objects, err := BuildExternalTLSResources(desired.ServiceAccounts, service); err == nil || objects != nil {
 		t.Fatalf("an IP route must not use an unconfigured gateway port: %v, %v", objects, err)
+	}
+}
+
+func assertReadableServiceEntryName(t *testing.T, name, prefix string) {
+	t.Helper()
+	if !strings.HasPrefix(name, prefix) || len(name) != len(prefix)+16 || len(validation.IsDNS1123Label(name)) != 0 {
+		t.Errorf("expected a DNS-safe ServiceEntry name with prefix %q and a short ID, got %q", prefix, name)
 	}
 }
 
