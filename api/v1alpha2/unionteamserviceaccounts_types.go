@@ -47,6 +47,7 @@ type UnionServiceAccount struct {
 // +kubebuilder:validation:XValidation:rule="has(self.host) != has(self.ip)",message="Specify exactly one of host or ip"
 // +kubebuilder:validation:XValidation:rule="!has(self.ip) || (has(self.protocol) && self.protocol == 'tcp' && has(self.ports))",message="IP destinations require protocol tcp and at least one port"
 // +kubebuilder:validation:XValidation:rule="!has(self.ports) || (has(self.protocol) && self.protocol == 'tcp')",message="Explicit ports require protocol tcp"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocol) || self.protocol != 'tcp' || has(self.ports)",message="Protocol tcp requires at least one explicit port"
 // +kubebuilder:validation:XValidation:rule="!has(self.protocol) || self.protocol != 'tcp' || !has(self.paths) || size(self.paths) == 0",message="TCP destinations do not support paths"
 type Host struct {
 	// Host is a DNS name, not an IP literal.

@@ -82,8 +82,11 @@ func addV1Alpha2Destination(account *uniontypes.ServiceAccount, host datanavnov1
 
 	managed, internal := hostmap[host.Host]
 	managedTCP := internal && strings.EqualFold(managed.Protocol, "TCP")
-	if len(host.Ports) != 0 || (!internal && host.Protocol == protocolTCP) {
-		if internal || host.Protocol != protocolTCP || len(host.Paths) != 0 || len(host.Ports) == 0 {
+	if internal && (host.Protocol != "" || len(host.Ports) != 0) {
+		return fmt.Errorf("managed hostname %q uses the host map configuration; omit protocol and ports", host.Host)
+	}
+	if len(host.Ports) != 0 || host.Protocol == protocolTCP {
+		if host.Protocol != protocolTCP || len(host.Paths) != 0 || len(host.Ports) == 0 {
 			return fmt.Errorf("external TLS requires an unmanaged hostname and explicit TCP ports without paths")
 		}
 		ports, err := explicitTCPPorts(host.Ports)
@@ -94,15 +97,7 @@ func addV1Alpha2Destination(account *uniontypes.ServiceAccount, host datanavnov1
 		return nil
 	}
 	switch host.Protocol {
-	case "":
-	case "http":
-		if managedTCP {
-			return fmt.Errorf("HTTP does not match the managed TCP route for %q", host.Host)
-		}
-	case protocolTCP:
-		if !managedTCP {
-			return fmt.Errorf("TCP requires a managed TCP route for %q", host.Host)
-		}
+	case "", "http":
 	default:
 		return fmt.Errorf("unsupported protocol %q", host.Protocol)
 	}

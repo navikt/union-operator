@@ -98,7 +98,7 @@ func TestCompatibilityAdmissionProtectsStoredRoutingHints(t *testing.T) {
 	})
 }
 
-func TestAdmissionRejectsNativeHostMapMismatchButAllowsFinalizerUpdates(t *testing.T) {
+func TestAdmissionRejectsManagedHostProtocolButAllowsFinalizerUpdates(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := alpha2.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
@@ -109,11 +109,11 @@ func TestAdmissionRejectsNativeHostMapMismatchButAllowsFinalizerUpdates(t *testi
 	}
 	next := &alpha2.UnionTeamServiceAccounts{Spec: alpha2.UnionTeamServiceAccountsSpec{
 		ServiceAccounts: []alpha2.UnionServiceAccount{{Name: "worker", Allowlist: []alpha2.Host{
-			{Host: "managed.example.com", Protocol: "http"},
+			{Host: "managed.example.com", Protocol: "tcp"},
 		}}},
 	}}
 	defaultCompatibility(t, handler, nil, next)
-	if _, err := handler.ValidateCreate(t.Context(), next); err == nil || !strings.Contains(err.Error(), "managed TCP route") {
+	if _, err := handler.ValidateCreate(t.Context(), next); err == nil || !strings.Contains(err.Error(), "omit protocol and ports") {
 		t.Fatalf("expected a host map validation error, got %v", err)
 	}
 	old := next.DeepCopy()

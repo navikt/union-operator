@@ -147,9 +147,10 @@ func TestFromV1Alpha2RejectsUnsupportedRoutes(t *testing.T) {
 		{"HTTP to IP", datanavnov1alpha2.Host{IP: "192.0.2.1", Protocol: "http"}, "require TCP"},
 		{"link-local IP", datanavnov1alpha2.Host{IP: "169.254.1.2", Protocol: "tcp", Ports: []int32{3307}}, "unicast IP"},
 		{"TCP with paths", datanavnov1alpha2.Host{Host: "external.example.com", Protocol: "tcp", Ports: []int32{443}, Paths: []string{"/api"}}, "without paths"},
-		{"managed host with explicit ports", datanavnov1alpha2.Host{Host: "internal.example.com", Protocol: "tcp", Ports: []int32{443}}, "unmanaged hostname"},
+		{"managed host with explicit ports", datanavnov1alpha2.Host{Host: "internal.example.com", Protocol: "tcp", Ports: []int32{443}}, "omit protocol and ports"},
+		{"managed host with matching protocol", datanavnov1alpha2.Host{Host: "internal.example.com", Protocol: "tcp"}, "omit protocol and ports"},
 		{"unmanaged TCP without ports", datanavnov1alpha2.Host{Host: "external.example.com", Protocol: "tcp"}, "explicit TCP ports"},
-		{"HTTP on a TCP route", datanavnov1alpha2.Host{Host: "internal.example.com", Protocol: "http"}, "does not match"},
+		{"HTTP on a TCP route", datanavnov1alpha2.Host{Host: "internal.example.com", Protocol: "http"}, "omit protocol and ports"},
 		{"path on a TCP route", datanavnov1alpha2.Host{Host: "internal.example.com", Paths: []string{"/api/*"}}, "do not support paths"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

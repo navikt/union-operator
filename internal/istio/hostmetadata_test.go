@@ -398,7 +398,7 @@ func TestV1Alpha2ProgramsExistingEgressRoutes(t *testing.T) {
 			Project: "project", Domain: "dev",
 			ServiceAccounts: []alpha2.UnionServiceAccount{{Name: "worker", Allowlist: []alpha2.Host{
 				{Host: externalHost, Protocol: "http", Paths: []string{"/api/*"}},
-				{Host: internalHost, Protocol: "tcp"},
+				{Host: internalHost},
 			}}},
 		},
 	}, "gcp-project", hostmap)
