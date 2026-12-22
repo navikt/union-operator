@@ -314,11 +314,15 @@ func tlsDestination(host, subset string, port uint32) *networking.RouteDestinati
 }
 
 func newExternalTLSPolicy(sa uniontypes.ServiceAccount, key tlsRouteKey, destination string, targetPort int32) *istiosecurity.AuthorizationPolicy {
-	principal := fmt.Sprintf("cluster.local/ns/%s/sa/%s", sa.Namespace(), sa.Name)
+	namespace := sa.Namespace()
+	principal := fmt.Sprintf("cluster.local/ns/%s/sa/%s", namespace, sa.Name)
 	hash := sha256.Sum256(fmt.Appendf(nil, "%s/%s", principal, key.name()))
 	id := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hash[:8]))
-	account := strings.TrimRight(sa.Name[:min(len(sa.Name), 63-1-len(id))], "-")
-	meta := externalTLSMetadata(account + "-" + id)
+	budget := 63 - 2 - len(id)
+	// Reserve room for the ServiceAccount when the workload namespace is long.
+	namespace = strings.TrimRight(namespace[:min(len(namespace), budget-min(len(sa.Name), budget/2))], "-")
+	account := strings.TrimRight(sa.Name[:min(len(sa.Name), budget-len(namespace))], "-")
+	meta := externalTLSMetadata(namespace + "-" + account + "-" + id)
 	meta.Annotations = map[string]string{"data.nav.no/destination": destination}
 	meta.Labels["data.nav.no/destination-port"] = fmt.Sprint(key.port)
 	meta.Labels["project"] = sa.Project

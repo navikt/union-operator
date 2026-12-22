@@ -42,13 +42,14 @@ func TestExternalTLSPolicyIdentifiesCallerAndRecordsDestination(t *testing.T) {
 		destination string
 		prefix      string
 	}{
-		{sa, tlsRouteKey{"api.example.com", 443}, "api.example.com", sa.Name + "-"},
-		{sa, tlsRouteKey{"api.example.com", 8443}, "api.example.com", sa.Name + "-"},
-		{other, tlsRouteKey{"api.example.com", 443}, "api.example.com", "other-"},
-		{sa, tlsRouteKey{"synthetic", 3307}, "::1:abcd", sa.Name + "-"},
-		{sa, tlsRouteKey{longTestHost, 443}, longTestHost, sa.Name + "-"},
-		{sa, tlsRouteKey{longTestHost + ".other", 443}, longTestHost + ".other", sa.Name + "-"},
-		{longAccount, tlsRouteKey{"api.example.com", 443}, "api.example.com", strings.Repeat("a", 48) + "-"},
+		{sa, tlsRouteKey{"api.example.com", 443}, "api.example.com", caller},
+		{sa, tlsRouteKey{"api.example.com", 8443}, "api.example.com", caller},
+		{other, tlsRouteKey{"api.example.com", 443}, "api.example.com", sa.Namespace() + "-other-"},
+		{sa, tlsRouteKey{"synthetic", 3307}, "::1:abcd", caller},
+		{sa, tlsRouteKey{longTestHost, 443}, longTestHost, caller},
+		{sa, tlsRouteKey{longTestHost + ".other", 443}, longTestHost + ".other", caller},
+		{longAccount, tlsRouteKey{"api.example.com", 443}, "api.example.com", sa.Namespace() + "-" + strings.Repeat("a", 26) + "-"},
+		{longCaller, tlsRouteKey{"api.example.com", 443}, "api.example.com", strings.Repeat("p", 24) + "-" + strings.Repeat("a", 24) + "-"},
 	} {
 		policy := newExternalTLSPolicy(tc.account, tc.key, tc.destination, 10443)
 		name := policy.Name
@@ -71,16 +72,16 @@ func TestExternalTLSPolicyUsesCurrentName(t *testing.T) {
 	ctx := t.Context()
 	sa := testServiceAccount()
 	desired := newExternalTLSPolicy(sa, tlsRouteKey{"api.example.com", 443}, "api.example.com", 10443)
-	shortName := client.ObjectKeyFromObject(desired)
+	currentName := client.ObjectKeyFromObject(desired)
 	old := desired.DeepCopy()
-	old.Name = "project-domain-worker-api-example-com-443-" + desired.Name[strings.LastIndexByte(desired.Name, '-')+1:]
+	old.Name = sa.Name + desired.Name[strings.LastIndexByte(desired.Name, '-'):]
 	c := hostTestClient(t, old)
 	r := Reconciler{Client: c}
 	if err := r.syncExternalTLS(ctx, c, []client.Object{desired}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Get(ctx, shortName, &istiosecurity.AuthorizationPolicy{}); err != nil {
-		t.Fatalf("grant must use the short name: %v", err)
+	if err := c.Get(ctx, currentName, &istiosecurity.AuthorizationPolicy{}); err != nil {
+		t.Fatalf("grant must use the current name: %v", err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(old), &istiosecurity.AuthorizationPolicy{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("old name must not be reused or left behind: %v", err)
